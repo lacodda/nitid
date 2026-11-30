@@ -6,7 +6,8 @@ description: Ctrl+P prints the picture on screen through the Windows print dialo
 **`Ctrl+P` opens the Windows print dialog** — the system's own, the one the
 Photos app opens, in the language Windows speaks, with the printers,
 paper sizes and options your driver offers. The preview on its right is the
-page as it will come out of the printer.
+page as it will come out of the printer. **Print** on the toolbar opens the
+same dialog.
 
 The page starts turned the way the picture is: a picture wider than it is tall
 starts on a landscape sheet, so it does not use half the paper. Change the

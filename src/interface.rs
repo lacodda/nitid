@@ -58,6 +58,16 @@ const TOOLBAR_HEIGHT: f32 = 40.0;
 /// How far above the bottom of the window the crop bar sits.
 const CROP_BAR_HEIGHT: f32 = 78.0;
 
+/// What the button holding the rest of the toolbar says.
+const MORE: &str = "…";
+
+/// The menu behind that button, by a name of its own rather than one egui
+/// derives from the button: the toolbar asks whether it is open to decide
+/// whether to stay, and the button's own id moves with the groups beside it.
+fn overflow_id() -> egui::Id {
+    egui::Id::unique("toolbar overflow")
+}
+
 /// What the status line says about the picture on screen.
 ///
 /// Gathered by the application rather than read from the renderer: everything
@@ -309,6 +319,14 @@ pub enum Action {
     CopyPassport,
     /// Open the start screen over the picture, or put it away.
     Recent,
+    /// A slideshow in the folder's order, or stop the one that runs.
+    Slideshow,
+    /// A shuffled slideshow, or stop the one that runs.
+    Shuffle,
+    /// The picture on another display, the next one, or off.
+    Display,
+    /// Print the picture through the dialog Windows prints with.
+    Print,
 }
 
 /// What the crop bar asks for.
@@ -425,6 +443,13 @@ pub struct Interface {
     /// decides whether a frame is laid out at all: the digest has to be able
     /// to see it change.
     toolbar_shown: bool,
+    /// Where the pointer was last seen, in logical points, or `None` once it
+    /// left the window.
+    ///
+    /// Kept for the one moment the toolbar has to decide without a pointer
+    /// move: its menu closing on a click well below the bar, where the bar
+    /// would otherwise stay down until the hand moved again.
+    pointer: Option<(f32, f32)>,
     /// Whether the settings dialog is up, and which of its sections is open.
     settings_shown: bool,
     section: Section,
@@ -566,6 +591,7 @@ impl Interface {
             // Pinned open is shown from the first frame; the other two rules
             // wait for the pointer, which has not moved yet.
             toolbar_shown: chrome.toolbar == Chrome::Always,
+            pointer: None,
             settings_shown: false,
             section: Section::default(),
             chrome,
@@ -856,10 +882,16 @@ impl Interface {
     /// The band it hides at is deeper than the one it appears at, so a pointer
     /// resting exactly on the boundary does not flicker the toolbar on and off
     /// with every pixel of movement.
+    ///
+    /// While its menu is open the toolbar stays wherever the pointer goes: the
+    /// menu hangs from a button on the bar, so the hand reaching down into it
+    /// would otherwise take the bar away, and the menu with it.
     pub fn follow_pointer(&mut self, pointer: Option<(f32, f32)>) -> bool {
+        self.pointer = pointer;
         let shown = match self.chrome.toolbar {
             Chrome::Always => true,
             Chrome::Never => false,
+            Chrome::Hover if self.toolbar_shown && self.menu_open() => true,
             Chrome::Hover => match pointer {
                 Some((_, y)) if self.toolbar_shown => y <= TOOLBAR_REVEAL.max(TOOLBAR_HEIGHT),
                 Some((_, y)) => y <= TOOLBAR_REVEAL,
@@ -869,6 +901,26 @@ impl Interface {
         let changed = shown != self.toolbar_shown;
         self.toolbar_shown = shown;
         changed
+    }
+
+    /// Whether the menu holding the rest of the toolbar is open.
+    pub fn menu_open(&self) -> bool {
+        egui::Popup::is_id_open(&self.context, overflow_id())
+    }
+
+    /// Close the toolbar's menu, and say whether it was open.
+    ///
+    /// Asked by the viewer before `Esc` does anything else. egui closes the
+    /// menu on the key by itself, but the viewer hears the key as well, and
+    /// to the viewer a bare `Esc` ends the program: a key meant to put a menu
+    /// away must not close the window behind it.
+    pub fn close_menu(&mut self) -> bool {
+        let open = self.menu_open();
+        if open {
+            egui::Popup::close_id(&self.context, overflow_id());
+            self.owed_frame = true;
+        }
+        open
     }
 
     /// Raise a message.
@@ -898,6 +950,7 @@ impl Interface {
     /// screen rectangle. The `Action` is whatever button was pressed this
     /// frame, and it is the interface's whole say in what the viewer does.
     pub fn layout(&mut self, raw: egui::RawInput, status: &Status, config: &mut Config, now: Instant) -> (egui::FullOutput, Option<Action>, bool) {
+        let menu_was_open = self.menu_open();
         let keys_shown = self.keys_shown;
         let info_shown = self.info_shown;
         let histogram_shown = self.histogram_shown;
@@ -1112,6 +1165,17 @@ impl Interface {
             // not write the file. It is only a frame that is owed.
             self.owed_frame = true;
         }
+        // The toolbar's menu opened or closed inside this layout: the frame
+        // that carried the click was drawn before the menu came or went, so
+        // the one that agrees with it is owed. A menu closed by a click below
+        // the bar also lets the bar go, from where the pointer was last seen,
+        // rather than leaving it down until the hand moves again.
+        if self.menu_open() != menu_was_open {
+            self.owed_frame = true;
+            if menu_was_open {
+                self.follow_pointer(self.pointer);
+            }
+        }
         (output, action, edited)
     }
 
@@ -1190,8 +1254,9 @@ impl Interface {
             // line says without anything else in the digest moving.
             + &format!("|{}|{:?}|{}", status.marked, status.pattern, status.following)
             // A show starting, pausing, changing pace or order, and the other
-            // display coming and going.
-            + &format!("|{:?}|{}", status.slideshow, status.presenting)
+            // display coming and going — and the toolbar's menu, which is
+            // where their buttons are on a narrow window.
+            + &format!("|{:?}|{}|{}", status.slideshow, status.presenting, self.menu_open())
             // The start screen, by the one number the application moves when
             // anything on it changes, and what the hotkey box holds.
             + &format!(
@@ -1256,30 +1321,69 @@ impl Interface {
 /// the order in the source inside every group, and a separator placed with
 /// `or_else` vanished on the frame a button was pressed — the bar shifted
 /// under the pointer at the moment it was used.
+///
+/// **A narrow window puts the last groups behind `…`** (v0.46). Every group is
+/// measured before anything is drawn, and the ones that would not fit beside
+/// the mark and the name go into a menu, whole and from the end, so what stays
+/// on the bar still reads in the order it is written. The window's own
+/// controls never go: they are the way to the settings and to the list of
+/// keys, which is where a person who cannot find a button looks next. Before,
+/// the buttons simply ran on under the identity — at 1280 pixels and 150% the
+/// back button was already past the left edge — and three actions had no
+/// button at all because there was nowhere to put one.
 fn toolbar(ui: &mut egui::Ui, status: &Status, info_shown: bool, histogram_shown: bool, mark: &mut Option<egui::TextureHandle>) -> Option<Action> {
     let groups = toolbar_groups(status, info_shown, histogram_shown);
+    load_mark(ui, mark);
 
     egui::Panel::top("toolbar")
         .frame(egui::Frame::new().fill(crate::theme::panel(ui)).inner_margin(egui::Margin::symmetric(8, 4)))
         .show(ui, |ui| {
+            // Measured with the widgets themselves, laid out where nothing can
+            // see or press them, so the room asked for is the room they take
+            // — an estimate from the font would drift from egui's padding the
+            // first time either changed.
+            let spacing = ui.spacing().item_spacing.x;
+            let widths: Vec<f32> = groups
+                .iter()
+                .map(|group| {
+                    width_of(ui, |ui| {
+                        for tool in group {
+                            draw_tool(ui, tool);
+                        }
+                    })
+                })
+                .collect();
+            let join = width_of(ui, separator) + 2.0 * spacing;
+            let more = width_of(ui, |ui| {
+                ui.add(egui::Button::new(MORE));
+            });
+            let home = width_of(ui, |ui| {
+                home_link(ui, mark);
+            });
+            let room = ui.available_width() - home - spacing;
+            let kept = groups_that_fit(&widths, join, more, room);
+            let (pinned, rest) = groups.split_last().expect("the toolbar has the window's own controls");
+            let (shown, hidden) = rest.split_at(kept);
+
             // The actions are laid out first, from the right, so they always
             // get their room; the identity on the left takes what is left,
             // and it is the trail that gives way on a narrow window.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Right to left, so the list is walked from its end: the last
-                // group is the rightmost, and the last button in each group
-                // the rightmost within it.
-                let mut chosen = None;
-                for (index, group) in groups.iter().rev().enumerate() {
-                    if index > 0 {
-                        separator(ui);
-                    }
-                    for tool in group.iter().rev() {
-                        // Every button is drawn whatever was pressed before
-                        // it; only the first press is kept.
-                        let pressed = draw_tool(ui, tool);
-                        chosen = chosen.or(pressed);
-                    }
+                // Right to left, so everything is walked from its end: the
+                // window's controls are the rightmost, then the menu when
+                // there is one, then the groups that stayed, last first — and
+                // the last button in each group the rightmost within it.
+                let mut chosen = draw_group(ui, pinned);
+                if !hidden.is_empty() {
+                    separator(ui);
+                    chosen = chosen.or(overflow_menu(ui, hidden));
+                }
+                for group in shown.iter().rev() {
+                    separator(ui);
+                    // Every button is drawn whatever was pressed before it;
+                    // only the first press is kept.
+                    let pressed = draw_group(ui, group);
+                    chosen = chosen.or(pressed);
                 }
 
                 let home = ui
@@ -1290,6 +1394,104 @@ fn toolbar(ui: &mut egui::Ui, status: &Status, info_shown: bool, histogram_shown
             .inner
         })
         .inner
+}
+
+/// One group's buttons, right to left, and the first of them pressed.
+fn draw_group(ui: &mut egui::Ui, group: &[Tool]) -> Option<Action> {
+    let mut chosen = None;
+    for tool in group.iter().rev() {
+        let pressed = draw_tool(ui, tool);
+        chosen = chosen.or(pressed);
+    }
+    chosen
+}
+
+/// How wide `add` lays out, left to right, without anything of it being seen
+/// or pressed.
+///
+/// Invisible and clipped to nothing as well: an invisible widget still takes
+/// part in hit testing, and a measured copy of a button lying over the real
+/// one would take its pointer.
+fn width_of(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> f32 {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .sizing_pass()
+            .invisible()
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(egui::Rect::NOTHING);
+    add(&mut child);
+    child.min_rect().width()
+}
+
+/// How many of the groups stay on the bar, given each one's width, what a
+/// separator between two of them takes, what the menu's button takes, and the
+/// room there is.
+///
+/// The last group is the window's own controls and is always on the bar, so
+/// the count is of the others. They leave whole and from the end — a group
+/// that would fit after one that did not still goes, or the bar would stop
+/// reading in its written order — and the menu's button takes their place,
+/// joined to its neighbours like a group.
+fn groups_that_fit(widths: &[f32], join: f32, more: f32, room: f32) -> usize {
+    let Some((pinned, rest)) = widths.split_last() else {
+        return 0;
+    };
+    let whole = rest.iter().sum::<f32>() + pinned + join * rest.len() as f32;
+    if whole <= room {
+        return rest.len();
+    }
+    let mut used = pinned + join + more;
+    let mut kept = 0;
+    for width in rest {
+        if used + join + width > room {
+            break;
+        }
+        used += join + width;
+        kept += 1;
+    }
+    kept
+}
+
+/// The button at the end of the bar holding the groups that did not fit, and
+/// the action chosen from its menu.
+///
+/// The menu reads like the bar would have: the groups in their order,
+/// separated, each button with its key at the right, a state shown as on or
+/// off and a dead one greyed rather than left out.
+fn overflow_menu(ui: &mut egui::Ui, hidden: &[Vec<Tool>]) -> Option<Action> {
+    let button = ui
+        .add(egui::Button::new(MORE).selected(egui::Popup::is_id_open(ui.ctx(), overflow_id())))
+        .on_hover_text("The rest of the toolbar, which the window is too narrow to show");
+    egui::Popup::menu(&button)
+        .id(overflow_id())
+        .show(|ui| {
+            let mut chosen = None;
+            for (index, group) in hidden.iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                for tool in group {
+                    let item = egui::Button::new(tool.label).shortcut_text(key_of(tool.hint));
+                    let item = match tool.on {
+                        Some(on) => item.selected(on),
+                        None => item,
+                    };
+                    let pressed = ui.add_enabled(tool.enabled, item).on_hover_text(tool.hint).clicked();
+                    chosen = chosen.or(pressed.then_some(tool.action));
+                }
+            }
+            chosen
+        })
+        .and_then(|shown| shown.inner)
+}
+
+/// The key a hint names in the brackets at its end: `S` from "A slideshow
+/// …  (S)". The hint is the one place the key is written, and a test holds it
+/// against the key the button asks for, so the menu reads it from there
+/// rather than keeping a second copy that could say something else.
+fn key_of(hint: &str) -> &str {
+    hint.rsplit_once('(').and_then(|(_, tail)| tail.strip_suffix(')')).unwrap_or_default()
 }
 
 /// One button of the toolbar, as data.
@@ -1303,6 +1505,11 @@ struct Tool {
     /// that only does something.
     on: Option<bool>,
     action: Action,
+    /// Every label the button can wear, for one whose label changes with
+    /// what it shows. It keeps the width of the widest, so the bar does not
+    /// shift under the pointer as the label changes — and so whether a group
+    /// fits on the bar depends on the window and on nothing being shown.
+    wears: &'static [&'static str],
 }
 
 fn tool(label: &'static str, hint: &'static str, enabled: bool, action: Action) -> Tool {
@@ -1312,6 +1519,7 @@ fn tool(label: &'static str, hint: &'static str, enabled: bool, action: Action) 
         enabled,
         on: None,
         action,
+        wears: &[],
     }
 }
 
@@ -1322,17 +1530,28 @@ fn state(label: &'static str, hint: &'static str, enabled: bool, on: bool, actio
         enabled,
         on: Some(on),
         action,
+        wears: &[],
     }
 }
+
+/// What the backdrop button says while the viewer's own scene is behind the
+/// picture, which has no name of its own in the status line.
+const SCENE: &str = "scene";
+
+/// Every label the backdrop button can wear.
+const BACKDROPS: [&str; 4] = [SCENE, "checker", "black", "white"];
 
 /// The toolbar's buttons, in groups, as they read from left to right.
 ///
 /// Where the hand goes first is on the left: through the folder, then the
 /// framing, then the turn, the scene, the cull and the comparison, then the
-/// panels that read the picture, and the window's own controls at the end. A
-/// button is disabled rather than hidden when it would do nothing: a strip
-/// whose contents move about as folders change is harder to aim at than one
-/// that is always the same shape.
+/// panels that read the picture, then where else the picture can go, and the
+/// window's own controls at the end. A button is disabled rather than hidden
+/// when it would do nothing: a strip whose contents move about as folders
+/// change is harder to aim at than one that is always the same shape.
+///
+/// The order is also the order the groups give way in on a narrow window:
+/// from the end, into the menu, all but the last.
 fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> Vec<Vec<Tool>> {
     let alone = status.position.is_none_or(|(_, count)| count <= 1);
     let showing = status.size.is_some();
@@ -1340,6 +1559,9 @@ fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> V
     // A comparison can be left from a picture with nothing beside it — a
     // paste replaces the right-hand one and takes the folder with it.
     let can_compare = comparing.is_some() || (showing && !alone);
+    // A show that runs can always be stopped, whatever the folder became.
+    let shuffled = status.slideshow.map(|show| show.shuffled);
+    let can_show = shuffled.is_some() || (showing && !alone);
 
     vec![
         vec![
@@ -1357,13 +1579,16 @@ fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> V
             tool("↻", "Turn clockwise  (R)", showing, Action::TurnRight),
         ],
         vec![
-            state(
-                status.backdrop.unwrap_or("scene"),
-                "What shows through transparency  (B)",
-                true,
-                status.backdrop.is_some(),
-                Action::Backdrop,
-            ),
+            Tool {
+                wears: &BACKDROPS,
+                ..state(
+                    status.backdrop.unwrap_or(SCENE),
+                    "What shows through transparency  (B)",
+                    true,
+                    status.backdrop.is_some(),
+                    Action::Backdrop,
+                )
+            },
             state("Lock", "Hold the framing across a step  (L)", !alone, status.locked, Action::Lock),
         ],
         // The cull, in the order the hand meets it: judge this one, judge it
@@ -1407,6 +1632,32 @@ fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> V
             state("Clip", "Mark what the file clipped  (G)", showing, status.clipping, Action::Clipping),
             state("Pick", "Read the colour under the pointer  (C)", showing, status.picking, Action::Pick),
         ],
+        // Where else the picture goes: one after another on this screen, on
+        // the television, on paper.
+        vec![
+            state(
+                "Show",
+                "A slideshow in the folder's order; again to stop  (S)",
+                can_show,
+                shuffled == Some(false),
+                Action::Slideshow,
+            ),
+            state(
+                "Shuffle",
+                "A slideshow in a shuffled order; again to stop  (Shift+S)",
+                can_show,
+                shuffled == Some(true),
+                Action::Shuffle,
+            ),
+            state(
+                "Display",
+                "The picture on another display, the next one, then off  (D)",
+                showing || status.presenting,
+                status.presenting,
+                Action::Display,
+            ),
+            tool("Print", "Print the picture  (Ctrl+P)", showing, Action::Print),
+        ],
         vec![
             tool("⛶", "Full screen  (F11)", true, Action::FullScreen),
             tool("⚙", "Settings  (,)", true, Action::Settings),
@@ -1425,8 +1676,8 @@ const MARK_PIXELS: u32 = 32;
 /// What goes between two steps of the trail.
 const TRAIL_STEP: &str = "  ›  ";
 
-/// The left of the bar: the mark, the name, and the trail to the file.
-fn identity(ui: &mut egui::Ui, status: &Status, mark: &mut Option<egui::TextureHandle>) -> Option<Action> {
+/// Upload the mark the first time the bar is shown.
+fn load_mark(ui: &egui::Ui, mark: &mut Option<egui::TextureHandle>) {
     if mark.is_none() {
         *mark = crate::icon::rgba(MARK_PIXELS).map(|(pixels, width, height)| {
             ui.ctx().load_texture(
@@ -1436,20 +1687,29 @@ fn identity(ui: &mut egui::Ui, status: &Status, mark: &mut Option<egui::TextureH
             )
         });
     }
-    // The mark and the name are the way home, the way they are on a web
-    // page: they open the start screen. A button of its own would have been
-    // one more on a bar that has no room left for one.
-    let home = ui
-        .scope(|ui| {
-            if let Some(texture) = mark {
-                ui.add(egui::Image::new((texture.id(), egui::vec2(MARK_SIZE, MARK_SIZE))));
-            }
-            ui.label(egui::RichText::new("nitid").strong());
-        })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("The pictures looked at lately  (O)");
+}
+
+/// The mark and the name: the part of the identity that never gives way, and
+/// so the room the actions leave it however narrow the window.
+///
+/// They are the way home, the way they are on a web page: they open the start
+/// screen. A button of its own would have been one more on a bar that has no
+/// room left for one.
+fn home_link(ui: &mut egui::Ui, mark: &Option<egui::TextureHandle>) -> egui::Response {
+    ui.scope(|ui| {
+        if let Some(texture) = mark {
+            ui.add(egui::Image::new((texture.id(), egui::vec2(MARK_SIZE, MARK_SIZE))));
+        }
+        ui.label(egui::RichText::new("nitid").strong());
+    })
+    .response
+    .interact(egui::Sense::click())
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The left of the bar: the mark, the name, and the trail to the file.
+fn identity(ui: &mut egui::Ui, status: &Status, mark: &mut Option<egui::TextureHandle>) -> Option<Action> {
+    let home = home_link(ui, mark).on_hover_text("The pictures looked at lately  (O)");
     let home = home.clicked().then_some(Action::Recent);
 
     let Some(path) = &status.path else {
@@ -1531,6 +1791,18 @@ fn draw_tool(ui: &mut egui::Ui, tool: &Tool) -> Option<Action> {
         Some(on) => egui::Button::new(tool.label).selected(on),
         None => egui::Button::new(tool.label),
     };
+    // As wide as the widest label it can wear, measured as a button of its
+    // own so the padding is egui's rather than a guess at it.
+    let widest = tool
+        .wears
+        .iter()
+        .map(|label| {
+            width_of(ui, |ui| {
+                ui.add(egui::Button::new(*label));
+            })
+        })
+        .fold(0.0, f32::max);
+    let button = button.min_size(egui::vec2(widest, 0.0));
     ui.add_enabled(tool.enabled, button).on_hover_text(tool.hint).clicked().then_some(tool.action)
 }
 
@@ -5958,32 +6230,322 @@ mod tests {
         assert_eq!(press(&mut interface, at, true), None, "a hidden toolbar answered a click");
     }
 
+    /// The window the toolbar was found too narrow for: 1280 pixels at 150%,
+    /// the laptop of the line, is 853 logical points across.
+    const NARROW: f32 = 853.0;
+
+    /// One frame `width` points across, with these events: every text it drew
+    /// and where, and what it asked for.
+    fn frame_at(interface: &mut Interface, status: &Status, width: f32, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, Option<Action>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let (mut output, action, _) = interface.layout(raw, status, &mut Config::default(), Instant::now());
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            collect_rects(&shape.shape, &mut texts);
+        }
+        drop(interface.context().tessellate(output.shapes, 1.0));
+        (texts, action)
+    }
+
+    fn collect_rects(shape: &egui::Shape, into: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => into.push((text.galley.text().to_string(), text.visual_bounding_rect())),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_rects(shape, into)),
+            _ => {}
+        }
+    }
+
+    /// The bar as it settles at `width`, with egui's pointer over the picture
+    /// so that nothing on the bar is hovered: what it drew and where.
+    fn settled_at(interface: &mut Interface, status: &Status, width: f32) -> Vec<(String, egui::Rect)> {
+        frame_at(interface, status, width, vec![egui::Event::PointerMoved(egui::pos2(width / 2.0, 300.0))]);
+        frame_at(interface, status, width, Vec::new()).0
+    }
+
+    /// A click at `at`, with the pointer arriving a frame ahead of the press
+    /// the way a hand does: egui answers a click on a widget it already has
+    /// under the pointer.
+    fn click_at(interface: &mut Interface, status: &Status, width: f32, at: egui::Pos2) -> Option<Action> {
+        frame_at(interface, status, width, vec![egui::Event::PointerMoved(at)]);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_at(interface, status, width, vec![egui::Event::PointerMoved(at), press(true), press(false)]).1
+    }
+
+    /// The bar's line of text, found by the name, which is always on it.
+    ///
+    /// Not `TOOLBAR_HEIGHT`: that is the band the pointer brings the bar down
+    /// in, deeper than the bar itself, and the menu starts inside it.
+    fn bar_line(texts: &[(String, egui::Rect)]) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(text, rect)| text == "nitid" && rect.top() < TOOLBAR_HEIGHT)
+            .map(|(_, rect)| *rect)
+            .expect("the name is on the bar")
+    }
+
+    /// Where a label was drawn on the bar, if it was.
+    fn on_bar(texts: &[(String, egui::Rect)], label: &str) -> Option<egui::Rect> {
+        let line = bar_line(texts);
+        texts
+            .iter()
+            .find(|(text, rect)| text == label && (rect.center().y - line.center().y).abs() < line.height())
+            .map(|(_, rect)| *rect)
+    }
+
+    /// Where a label was drawn under the bar and above the status line — in
+    /// the menu — if it was.
+    fn in_menu(texts: &[(String, egui::Rect)], label: &str) -> Option<egui::Rect> {
+        let line = bar_line(texts);
+        // The status line starts with the picture's name.
+        let floor = texts
+            .iter()
+            .filter(|(text, _)| text == "photo.jpg")
+            .map(|(_, rect)| rect.top())
+            .fold(f32::INFINITY, f32::min);
+        texts
+            .iter()
+            .find(|(text, rect)| text == label && rect.top() > line.bottom() + line.height() / 2.0 && rect.bottom() < floor)
+            .map(|(_, rect)| *rect)
+    }
+
+    /// How a button was reached.
+    #[derive(Debug, PartialEq)]
+    enum Reached {
+        Bar,
+        Menu,
+    }
+
+    /// Press the button for `wanted` the way a hand would at `width`: on the
+    /// bar if it is there, through the menu if it is not.
+    fn reach(status: &Status, width: f32, wanted: Action) -> Reached {
+        let label = toolbar_groups(status, false, false)
+            .into_iter()
+            .flatten()
+            .find(|tool| tool.action == wanted)
+            .unwrap_or_else(|| panic!("the toolbar has no button for {wanted:?}"))
+            .label;
+        let mut interface = Interface::new(Appearance::default());
+        interface.follow_pointer(Some((width / 2.0, 10.0)));
+        let texts = settled_at(&mut interface, status, width);
+
+        if let Some(button) = on_bar(&texts, label) {
+            assert_eq!(
+                click_at(&mut interface, status, width, button.center()),
+                Some(wanted),
+                "{label:?} is drawn on the bar, but pressing it did not ask for {wanted:?}"
+            );
+            return Reached::Bar;
+        }
+
+        let more = on_bar(&texts, MORE).unwrap_or_else(|| panic!("{label:?} is not on the bar, and there is no menu to look for it in"));
+        assert_eq!(
+            click_at(&mut interface, status, width, more.center()),
+            None,
+            "opening the menu asked for something"
+        );
+        assert!(interface.menu_open(), "pressing {MORE:?} did not open the menu");
+        // Measured on the frame it opens, placed on the next.
+        let (texts, _) = frame_at(&mut interface, status, width, Vec::new());
+        let item = in_menu(&texts, label).unwrap_or_else(|| panic!("{label:?} is neither on the bar nor in its menu"));
+        assert_eq!(
+            click_at(&mut interface, status, width, item.center()),
+            Some(wanted),
+            "{label:?} is in the menu, but choosing it did not ask for {wanted:?}"
+        );
+        assert!(!interface.menu_open(), "the menu stayed open after {label:?} was chosen from it");
+        Reached::Menu
+    }
+
     /// Every action the toolbar offers must be reachable by pressing it — a
     /// button that lays out under another one, or off the end of the strip,
-    /// is a feature nobody has.
+    /// is a feature nobody has. Measured on the narrow window the bar ran out
+    /// of room on (v0.46), not on a comfortable one: at 900 points the old
+    /// bar still fitted, and the test passed on a window nobody had.
+    ///
+    /// The actions are read from the bar's own list, so a button added to it
+    /// is walked without anyone remembering to add it here.
     #[test]
     fn every_toolbar_action_is_reachable() {
-        for wanted in [
-            Action::Previous,
-            Action::Next,
-            Action::ZoomOut,
-            Action::ZoomIn,
-            Action::Fit,
-            Action::Actual,
-            Action::TurnLeft,
-            Action::TurnRight,
-            Action::Lock,
-            Action::Backdrop,
-            Action::Info,
-            Action::FullScreen,
-            Action::Keys,
-            Action::Compare,
-            Action::Blink,
-        ] {
-            let mut interface = Interface::new(Appearance::default());
-            interface.follow_pointer(Some((400.0, 10.0)));
-            find_button(&mut interface, wanted);
+        let status = status();
+        let actions: Vec<Action> = toolbar_groups(&status, false, false).iter().flatten().map(|tool| tool.action).collect();
+        for wanted in [Action::Slideshow, Action::Shuffle, Action::Display, Action::Print] {
+            assert!(actions.contains(&wanted), "the toolbar has no button for {wanted:?}");
         }
+
+        let mut on_the_bar = 0;
+        let mut in_the_menu = 0;
+        for wanted in actions {
+            match reach(&status, NARROW, wanted) {
+                Reached::Bar => on_the_bar += 1,
+                Reached::Menu => in_the_menu += 1,
+            }
+        }
+        // Both ways were walked, or this proves less than it says: a bar that
+        // fitted would never open the menu, and one that put everything
+        // behind it would never press a button on the bar.
+        assert!(
+            on_the_bar > 0 && in_the_menu > 0,
+            "{on_the_bar} on the bar and {in_the_menu} in the menu at {NARROW} points"
+        );
+    }
+
+    /// No button runs on under the mark and the name, however narrow the
+    /// window — the defect the menu exists for: at 853 points the back button
+    /// was already past the left edge. And the window's own controls are on
+    /// the bar at every width, since they are where a lost person goes next.
+    #[test]
+    fn no_button_runs_under_the_name() {
+        let status = status();
+        let groups = toolbar_groups(&status, false, false);
+        let labels: Vec<&str> = groups.iter().flatten().map(|tool| tool.label).chain([MORE]).collect();
+        let pinned: Vec<&str> = groups.last().expect("the window's controls").iter().map(|tool| tool.label).collect();
+        for width in [360.0, 480.0, 640.0, NARROW, 1024.0, 1280.0, 1600.0] {
+            let mut interface = Interface::new(Appearance::default());
+            interface.follow_pointer(Some((width / 2.0, 10.0)));
+            let texts = settled_at(&mut interface, &status, width);
+
+            let name = on_bar(&texts, "nitid").unwrap_or_else(|| panic!("no name on the bar at {width} points"));
+            assert!(name.left() >= 0.0, "at {width} points the name was pushed off the window, to {}", name.left());
+            let leftmost = texts
+                .iter()
+                .filter(|(text, rect)| rect.center().y < TOOLBAR_HEIGHT && labels.contains(&text.as_str()))
+                .map(|(_, rect)| rect.left())
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                leftmost >= name.right(),
+                "at {width} points a button starts at {leftmost}, under the name, which ends at {}",
+                name.right()
+            );
+            for label in &pinned {
+                assert!(on_bar(&texts, label).is_some(), "at {width} points {label:?} left the bar");
+            }
+        }
+    }
+
+    /// A window wide enough for everything shows everything, and no menu.
+    #[test]
+    fn a_wide_window_has_no_menu() {
+        let status = status();
+        let mut interface = Interface::new(Appearance::default());
+        interface.follow_pointer(Some((800.0, 10.0)));
+        let texts = settled_at(&mut interface, &status, 1600.0);
+        assert!(on_bar(&texts, MORE).is_none(), "a menu at 1600 points, where everything fits");
+        for tool in toolbar_groups(&status, false, false).iter().flatten() {
+            assert!(on_bar(&texts, tool.label).is_some(), "{:?} is not on a bar with room for it", tool.label);
+        }
+    }
+
+    /// Groups leave the bar whole and from the end, the menu takes their
+    /// place, and the window's controls stay.
+    #[test]
+    fn groups_leave_whole_from_the_end_and_the_last_stays() {
+        // Four groups and the window's controls, a separator of 2 points and a
+        // menu button of 5.
+        let widths = [10.0, 10.0, 30.0, 10.0, 8.0];
+        let whole = 10.0 + 10.0 + 30.0 + 10.0 + 8.0 + 2.0 * 4.0;
+        assert_eq!(groups_that_fit(&widths, 2.0, 5.0, whole), 4, "everything fits in exactly its own width");
+        // A point short, and the last group gives way to the menu: the
+        // controls, the menu and three groups with their separators make 71.
+        assert_eq!(groups_that_fit(&widths, 2.0, 5.0, whole - 1.0), 3);
+        // Room for the first two and the small fourth, but not the wide third:
+        // the fourth goes too, or the bar would read out of its order.
+        assert_eq!(groups_that_fit(&widths, 2.0, 5.0, 52.0), 2);
+        // No room at all: everything but the controls is in the menu.
+        assert_eq!(groups_that_fit(&widths, 2.0, 5.0, 0.0), 0);
+        assert_eq!(groups_that_fit(&[], 2.0, 5.0, 100.0), 0, "an empty bar keeps nothing");
+    }
+
+    /// The backdrop button keeps the width of its widest label, so the bar
+    /// does not move under the pointer as `B` walks the backdrops — and the
+    /// menu takes the same groups whatever is behind the picture.
+    #[test]
+    fn the_bar_keeps_its_shape_whatever_the_backdrop() {
+        let first_button = |backdrop: Option<&'static str>| {
+            let mut status = status();
+            status.backdrop = backdrop;
+            let mut interface = Interface::new(Appearance::default());
+            interface.follow_pointer(Some((700.0, 10.0)));
+            let texts = settled_at(&mut interface, &status, 1600.0);
+            on_bar(&texts, "◀").expect("the back button").left()
+        };
+        let scene = first_button(None);
+        for backdrop in ["checker", "black", "white"] {
+            assert_eq!(first_button(Some(backdrop)), scene, "the bar moved when the backdrop became {backdrop}");
+        }
+    }
+
+    /// The labels the backdrop button keeps room for are the ones it wears.
+    #[test]
+    fn the_backdrop_button_keeps_room_for_every_label_it_wears() {
+        let worn: Vec<&str> = crate::gpu::Backdrop::ALL.iter().map(|backdrop| backdrop.name().unwrap_or(SCENE)).collect();
+        assert_eq!(worn, BACKDROPS);
+    }
+
+    /// The menu hangs from the bar, so the bar stays while the hand is down
+    /// in it; `Esc` puts it away and says so, once.
+    #[test]
+    fn the_toolbar_stays_while_its_menu_is_open() {
+        let status = status();
+        let mut interface = Interface::new(Appearance::default());
+        interface.follow_pointer(Some((400.0, 10.0)));
+        let texts = settled_at(&mut interface, &status, NARROW);
+        let more = on_bar(&texts, MORE).expect("a menu at 853 points");
+        click_at(&mut interface, &status, NARROW, more.center());
+        assert!(interface.menu_open(), "pressing {MORE:?} did not open the menu");
+
+        // The hand goes down into the menu, well below where the bar hides.
+        interface.follow_pointer(Some((more.center().x, 300.0)));
+        assert!(interface.toolbar_shown, "reaching into the menu took the toolbar away, and the menu with it");
+
+        // Closing it says it was open — which is what keeps the viewer from
+        // taking that `Esc` as a request to quit — and only once, or the
+        // viewer could never be quit with the key at all.
+        assert!(interface.close_menu(), "Esc found no menu to close");
+        assert!(!interface.menu_open());
+        assert!(!interface.close_menu(), "a menu that is gone still swallowed Esc");
+        interface.follow_pointer(Some((more.center().x, 300.0)));
+        assert!(!interface.toolbar_shown, "the toolbar stayed down after its menu closed");
+    }
+
+    /// An item chosen low in the menu lets the bar go at once, rather than
+    /// leaving it down over the picture until the hand moves again.
+    #[test]
+    fn the_bar_goes_when_its_menu_closes_below_it() {
+        let status = status();
+        let mut interface = Interface::new(Appearance::default());
+        interface.follow_pointer(Some((400.0, 10.0)));
+        let texts = settled_at(&mut interface, &status, NARROW);
+        let more = on_bar(&texts, MORE).expect("a menu at 853 points");
+        click_at(&mut interface, &status, NARROW, more.center());
+        let (texts, _) = frame_at(&mut interface, &status, NARROW, Vec::new());
+        let print = in_menu(&texts, "Print").expect("printing is in the menu at 853 points");
+        assert!(print.center().y > TOOLBAR_REVEAL, "the item is not below the bar, so this proves nothing");
+
+        interface.follow_pointer(Some((print.center().x, print.center().y)));
+        assert!(interface.toolbar_shown, "the bar went while the hand was in its menu");
+        interface.take_owed_frame();
+        assert_eq!(click_at(&mut interface, &status, NARROW, print.center()), Some(Action::Print));
+        assert!(!interface.toolbar_shown, "the bar stayed down over the picture after the menu closed");
+        assert!(interface.take_owed_frame(), "the frame without the menu was not asked for");
+    }
+
+    /// The menu writes each button's key from the hint, the one place it is
+    /// written.
+    #[test]
+    fn the_menu_reads_the_key_from_the_hint() {
+        assert_eq!(key_of("A slideshow in a shuffled order; again to stop  (Shift+S)"), "Shift+S");
+        assert_eq!(key_of("Print the picture  (Ctrl+P)"), "Ctrl+P");
+        assert_eq!(key_of("Nothing to press"), "");
     }
 
     /// With one file open there is nowhere to step to, and the buttons that

@@ -18,10 +18,22 @@ the left — a click on them opens the start screen, as `O` does (see
 lives as a trail of folders — the ones nearest
 the file stay when the window is narrow, and the full path is in its tooltip —
 and the actions on the right: step
-through the folder, zoom, fit, actual size, turn, the zoom lock, the backdrop,
-the Info panel, the histogram, the clipping zebra, the eyedropper, full
-screen. It carries nothing the keyboard does not, and every button names its
-key. Press `?` for the full list.
+through the folder, zoom, fit, actual size, turn, the backdrop, the zoom lock,
+the marks and the comparison, the Info panel, the histogram, the clipping
+zebra, the eyedropper, a slideshow in order or shuffled, the other display,
+printing, and full screen, the settings and the keys. It carries nothing the
+keyboard does not, and every button names its key. Press `?` for the full
+list.
+
+**A narrow window keeps every button.** When the actions do not fit beside the
+mark and the name, the last groups go behind a `…` button at the right, whole
+and in their order, and come back as the window widens — at 1280 pixels and
+150% scaling the picture panels and the slideshow, display and print group are
+in it. The menu shows each button's key beside it, and the state of the ones
+that switch something on. Full screen, the settings and the key list never go
+into it: they are where you look when a button is not where you expected.
+While the menu is open the toolbar stays down, wherever the pointer goes; a
+click or `Esc` puts it away, and `Esc` then does nothing else.
 
 **It is not on the way to the picture.** Laying the interface out and building
 its place on the GPU costs around forty milliseconds, so the first frame is the

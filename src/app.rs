@@ -2198,6 +2198,13 @@ impl App {
         if self.boxed() {
             return;
         }
+        // The toolbar's menu is put away by Esc before anything else hears
+        // it: to the viewer a bare Esc ends the program, and a key meant for
+        // a menu must not close the window behind it.
+        if key == Key::Named(NamedKey::Escape) && self.interface.close_menu() {
+            self.request_redraw();
+            return;
+        }
         // The start screen answers its own keys: the arrows move between
         // tiles there, and the keys that act on a picture have no picture to
         // act on.
@@ -5211,16 +5218,19 @@ impl App {
     /// would be a place for the toolbar and the keyboard to drift apart, and
     /// the drift would be invisible — both would work, differently.
     fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
-        let key = key_for(action);
+        let press = key_for(action);
         // Asked here, where a key stands for a button, and not in
         // `handle_key`, which the keyboard reaches with every key there is:
         // a bare Shift arrives as a key of its own on the way to `Shift+R`,
         // and asserting there ended a debug build on the first capital.
         debug_assert!(
-            handled(&key),
-            "the toolbar's {action:?} asks for {key:?}, which the viewer does not answer — the button would do nothing",
+            answered(&press),
+            "the toolbar's {action:?} asks for {press:?}, which the viewer does not answer — the button would do nothing",
         );
-        self.handle_key(&key, event_loop);
+        match &press {
+            Press::Bare(key) => self.handle_key(key, event_loop),
+            Press::Ctrl(key) => self.handle_chord(key),
+        }
         // A button press changes what is on screen, and the frame it was
         // pressed in was laid out before it happened.
         //
@@ -5860,14 +5870,34 @@ fn is_loupe(key: &Key) -> bool {
     matches!(key, Key::Character(character) if matches!(character.as_str(), "z" | "Z"))
 }
 
+/// A key as a toolbar button presses it: bare, or with Ctrl held.
+///
+/// Its own type rather than a bare `Key`, because printing is `Ctrl+P` and a
+/// `Key` cannot say Ctrl — a button standing for it would otherwise have had
+/// to call the printing itself, which is the second implementation `act`
+/// exists to prevent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Press {
+    Bare(Key),
+    Ctrl(Key),
+}
+
+/// Whether the viewer answers this press at all.
+fn answered(press: &Press) -> bool {
+    match press {
+        Press::Bare(key) => handled(key),
+        Press::Ctrl(key) => chord_for(key).is_some(),
+    }
+}
+
 /// The key a toolbar button stands for.
 ///
 /// The toolbar carries nothing the keyboard does not, which is what lets the
 /// button reuse the key handler rather than repeat it. It is also what the
 /// tooltips promise, and a test holds this against the key sheet so the three
 /// cannot come apart.
-fn key_for(action: Action) -> Key {
-    match action {
+fn key_for(action: Action) -> Press {
+    let key = match action {
         Action::Previous => Key::Named(NamedKey::ArrowLeft),
         Action::Next => Key::Named(NamedKey::ArrowRight),
         Action::ZoomOut => Key::Character("-".into()),
@@ -5893,7 +5923,12 @@ fn key_for(action: Action) -> Key {
         Action::Blink => Key::Character("V".into()),
         Action::CopyPassport => Key::Character("K".into()),
         Action::Recent => Key::Character("o".into()),
-    }
+        Action::Slideshow => Key::Character("s".into()),
+        Action::Shuffle => Key::Character("S".into()),
+        Action::Display => Key::Character("d".into()),
+        Action::Print => return Press::Ctrl(Key::Character("p".into())),
+    };
+    Press::Bare(key)
 }
 
 /// Whether an event egui asked to repaint for should also earn a new layout.
@@ -6713,14 +6748,18 @@ mod tests {
                 Token::Text(text) => literal = Some(text),
                 Token::Action(name) => {
                     let Some(hint) = literal.take() else { continue };
-                    let Some(named) = key_named_in(&hint) else { continue };
+                    let Some((ctrl, named)) = key_named_in(&hint) else { continue };
                     let Some(action) = action_named(&name) else { continue };
 
-                    let wanted = key_for(action);
-                    let Key::Character(asks) = &wanted else {
+                    // Ctrl is part of the key: a hint saying `Ctrl+P` over a
+                    // button pressing a bare `P` would promise printing and
+                    // mark the picture kept.
+                    let asks = match (ctrl, key_for(action)) {
+                        (false, Press::Bare(Key::Character(asks))) | (true, Press::Ctrl(Key::Character(asks))) => asks,
                         // A named key: the hint spells it out ("F11") and this
                         // gate does not rebuild that mapping from text.
-                        continue;
+                        (false, Press::Bare(Key::Named(_))) | (true, Press::Ctrl(Key::Named(_))) => continue,
+                        (_, press) => panic!("the toolbar hint {hint:?} tells the user {named:?}, but its button presses {press:?}"),
                     };
 
                     // Case is compared only where it carries meaning. A bare
@@ -6786,19 +6825,22 @@ mod tests {
         out
     }
 
-    /// The bare key a hint names in its parenthesised tail, if it names one
-    /// this gate can compare: a single character, optionally with `Shift`.
+    /// The key a hint names in its parenthesised tail, if it names one this
+    /// gate can compare: a single character, optionally with `Shift`, and
+    /// whether Ctrl is held for it.
     ///
-    /// Chords and named keys (`F11`, `Ctrl+C`) are skipped rather than
-    /// guessed at — `key_for` answers them with `Key::Named`, and a gate that
-    /// tried to rebuild those from text would be a second copy of the mapping.
-    fn key_named_in(hint: &str) -> Option<String> {
+    /// Named keys (`F11`) are skipped rather than guessed at — `key_for`
+    /// answers them with `Key::Named`, and a gate that tried to rebuild those
+    /// from text would be a second copy of the mapping.
+    fn key_named_in(hint: &str) -> Option<(bool, String)> {
         let open = hint.rfind('(')?;
         let close = hint.rfind(')')?;
         if close < open || !hint[close + 1..].trim().is_empty() {
             return None;
         }
         let named = &hint[open + 1..close];
+        let ctrl = named.starts_with("Ctrl+");
+        let named = named.strip_prefix("Ctrl+").unwrap_or(named);
         let bare = named.strip_prefix("Shift+").unwrap_or(named);
         // One ASCII character. The arrow glyphs are a single character too and
         // stand for named keys, which `key_for` answers with `Key::Named` —
@@ -6808,7 +6850,7 @@ mod tests {
         }
         // Shift arrives as the capital letter, which is how the viewer reads
         // it and how `key_for` states it.
-        Some(if named.starts_with("Shift+") { bare.to_uppercase() } else { bare.to_string() })
+        Some((ctrl, if named.starts_with("Shift+") { bare.to_uppercase() } else { bare.to_string() }))
     }
 
     /// The `Action` a name stands for, for the ones this gate compares.
@@ -7194,7 +7236,7 @@ mod tests {
     /// trusted: a hand-kept list is one an added action is forgotten from, and
     /// the two tests over it would then pass while saying nothing about the
     /// new button. Adding a variant now fails to compile until it is listed.
-    const EVERY_ACTION: [Action; 25] = [
+    const EVERY_ACTION: [Action; 29] = [
         Action::Previous,
         Action::Next,
         Action::ZoomOut,
@@ -7220,6 +7262,10 @@ mod tests {
         Action::Blink,
         Action::CopyPassport,
         Action::Recent,
+        Action::Slideshow,
+        Action::Shuffle,
+        Action::Display,
+        Action::Print,
     ];
 
     /// What makes `EVERY_ACTION` exhaustive: this match has no catch-all, so a
@@ -7255,6 +7301,10 @@ mod tests {
                 Action::Blink => 22,
                 Action::CopyPassport => 23,
                 Action::Recent => 24,
+                Action::Slideshow => 25,
+                Action::Shuffle => 26,
+                Action::Display => 27,
+                Action::Print => 28,
             };
         }
 
@@ -7277,8 +7327,8 @@ mod tests {
     #[test]
     fn every_toolbar_action_names_a_key_the_viewer_answers() {
         for action in EVERY_ACTION {
-            let key = key_for(action);
-            assert!(handled(&key), "the toolbar's {action:?} asks for {key:?}, which the viewer ignores");
+            let press = key_for(action);
+            assert!(answered(&press), "the toolbar's {action:?} asks for {press:?}, which the viewer ignores");
         }
     }
 
