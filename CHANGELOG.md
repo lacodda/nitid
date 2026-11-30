@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.46.0] - 2026-11-30
+
+### Bug Fixes
+- Draw the full-screen and settings buttons again
+- Let the trail give way to the buttons
+
+### CI
+- Allow for the colours Windows draws itself
+
+### Features
+- Keep every button on a narrow window, behind a menu
+
 ## [0.45.0] - 2026-11-24
 
 ### Build
