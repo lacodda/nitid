@@ -87,9 +87,12 @@ avif-parse = "2.1"
 # widget by hand. 0.37 stays on wgpu 30 and on that MSRV; it doubled the
 # default button padding, which `theme::BUTTON_PADDING` holds where the
 # toolbar was measured.
-# `default_fonts` is the only default kept: without a font egui draws no
-# text at all, and the interface is almost entirely text.
-egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
+# `default_fonts` is kept because without a font egui draws no text at all,
+# and the interface is almost entirely text. `monochrome_emoji_fonts` since
+# v0.46: 0.37 moved its emoji faces behind it, and the full-screen and gear
+# buttons on the toolbar had been empty boxes from v0.40 until a screenshot
+# showed it; a test now holds every label on the bar to the fonts carried.
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
 egui-wgpu = "0.37.0"
 # `default-features = false` drops accessibility (`accesskit`) and the
 # X11/Wayland backends; `clipboard` is taken back because the Info panel copies

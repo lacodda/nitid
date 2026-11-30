@@ -6484,6 +6484,34 @@ mod tests {
         }
     }
 
+    /// Every label on the bar can be drawn by the fonts the interface carries.
+    ///
+    /// egui 0.37 moved its emoji faces behind a feature of their own, and from
+    /// v0.40 the full-screen and settings buttons were two empty boxes — the
+    /// two buttons that never leave the bar, because they are where a lost
+    /// person looks. Found by a screenshot in v0.46, not by a test.
+    #[test]
+    fn every_label_on_the_bar_has_its_glyphs() {
+        let status = status();
+        let mut interface = Interface::new(Appearance::default());
+        interface.follow_pointer(Some((400.0, 10.0)));
+        settled_at(&mut interface, &status, 1600.0);
+        let font = egui::TextStyle::Button.resolve(&interface.context().global_style());
+        let labels = toolbar_groups(&status, false, false)
+            .iter()
+            .flatten()
+            .map(|tool| tool.label)
+            .chain(BACKDROPS)
+            .chain([MORE])
+            .collect::<Vec<_>>();
+        for label in labels {
+            assert!(
+                interface.context().fonts_mut(|fonts| fonts.has_glyphs(&font, label)),
+                "{label:?} would be drawn as a box: no font the interface carries has it"
+            );
+        }
+    }
+
     /// The labels the backdrop button keeps room for are the ones it wears.
     #[test]
     fn the_backdrop_button_keeps_room_for_every_label_it_wears() {
