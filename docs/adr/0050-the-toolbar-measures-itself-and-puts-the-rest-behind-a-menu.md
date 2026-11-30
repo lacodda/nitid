@@ -51,9 +51,23 @@ before.
 **While the menu is open, the toolbar stays.** The bar appears for a pointer
 near the top of the window and goes when it leaves; the menu hangs below it,
 so reaching into the menu would take the bar away and the menu with it. A menu
-closed by a click below the bar lets the bar go from where the pointer was
-last seen, and `Esc` closes the menu before the viewer hears it - to the viewer
-a bare `Esc` ends the program.
+closed below the bar - by a click or by `Esc` - lets the bar go from where the
+pointer was last seen, and `Esc` closes the menu before the viewer hears it:
+to the viewer a bare `Esc` ends the program.
+
+**The trail gives way entirely when it has to.** With the bar now filled up to
+the name, a narrow window leaves the trail no room, and it turned out it had
+never been cut short at all: a label in a row extends its text unless told to
+truncate, and replaces the wrap a `LayoutJob` carries with that, so the
+truncation set on the job was dropped and a long name ran on under the
+buttons. The label now truncates itself, and below 80 points the trail is left
+out rather than drawn as an ellipsis and two letters.
+
+**The bar's glyphs are held to the fonts carried.** egui 0.37 moved its emoji
+faces behind the `monochrome_emoji_fonts` feature; nitid kept only
+`default_fonts`, and from v0.40 the full-screen and settings buttons - the two
+that never leave the bar - were empty boxes. The feature is on, at about 740
+KB of fonts, and a test asks egui's fonts for every label the bar can show.
 
 **A button that stands for a chord says so.** The toolbar presses keys rather
 than doing things (the key handler is the one implementation); printing is

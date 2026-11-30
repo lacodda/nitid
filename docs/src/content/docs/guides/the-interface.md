@@ -16,7 +16,8 @@ top bar every product of the lacodda line opens with: the mark and the name on
 the left — a click on them opens the start screen, as `O` does (see
 [Where you left off](/nitid/guides/where-you-left-off/)) — then where the file
 lives as a trail of folders — the ones nearest
-the file stay when the window is narrow, and the full path is in its tooltip —
+the file stay when the window is narrow, a narrower one leaves the trail out
+for the buttons, and the full path is in its tooltip —
 and the actions on the right: step
 through the folder, zoom, fit, actual size, turn, the backdrop, the zoom lock,
 the marks and the comparison, the Info panel, the histogram, the clipping

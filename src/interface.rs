@@ -914,10 +914,15 @@ impl Interface {
     /// menu on the key by itself, but the viewer hears the key as well, and
     /// to the viewer a bare `Esc` ends the program: a key meant to put a menu
     /// away must not close the window behind it.
+    ///
+    /// The bar is let go from where the pointer was last seen, the way a menu
+    /// closed by a click lets it go: put away with the hand still down over
+    /// the picture, it would otherwise stay until the hand moved.
     pub fn close_menu(&mut self) -> bool {
         let open = self.menu_open();
         if open {
             egui::Popup::close_id(&self.context, overflow_id());
+            self.follow_pointer(self.pointer);
             self.owed_frame = true;
         }
         open
@@ -1676,6 +1681,10 @@ const MARK_PIXELS: u32 = 32;
 /// What goes between two steps of the trail.
 const TRAIL_STEP: &str = "  ›  ";
 
+/// The least room the trail is drawn in, in points: the ellipsis, a step and
+/// the start of the file's name. Below it the trail is left out.
+const TRAIL_LEAST: f32 = 80.0;
+
 /// Upload the mark the first time the bar is shown.
 fn load_mark(ui: &egui::Ui, mark: &mut Option<egui::TextureHandle>) {
     if mark.is_none() {
@@ -1719,6 +1728,15 @@ fn identity(ui: &mut egui::Ui, status: &Status, mark: &mut Option<egui::TextureH
     if steps.is_empty() {
         return home;
     }
+    // The trail is what gives way on a narrow window, and with too little
+    // room it gives way entirely: the ellipsis and two letters of a name say
+    // nothing, and a label given no room at all is not cut short but drawn
+    // whole, under the buttons — which is what the first window narrow
+    // enough to fill the bar showed (v0.46).
+    let spacing = ui.spacing().item_spacing.x;
+    if ui.available_width() - width_of(ui, separator) - spacing < TRAIL_LEAST {
+        return home;
+    }
     separator(ui);
 
     // Measured with the font the steps are drawn in, so what is dropped is
@@ -1743,8 +1761,12 @@ fn identity(ui: &mut egui::Ui, status: &Status, mark: &mut Option<egui::TextureH
             job.append(TRAIL_STEP, 0.0, dim.clone());
         }
     }
-    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-    ui.add(egui::Label::new(job).selectable(false)).on_hover_text(path.display().to_string());
+    // Cut short by the label itself: a label in a row extends its text to
+    // whatever length it is unless told to truncate, and replaces any wrap
+    // the job carries with that — so a truncation set on the job was never
+    // applied, and a name longer than the room ran on under the buttons.
+    ui.add(egui::Label::new(job).selectable(false).truncate())
+        .on_hover_text(path.display().to_string());
     home
 }
 
@@ -6405,7 +6427,8 @@ mod tests {
     /// the bar at every width, since they are where a lost person goes next.
     #[test]
     fn no_button_runs_under_the_name() {
-        let status = status();
+        let mut status = status();
+        status.path = Some(PathBuf::from("/photos/2026/iceland/falls-at-dawn.jpg"));
         let groups = toolbar_groups(&status, false, false);
         let labels: Vec<&str> = groups.iter().flatten().map(|tool| tool.label).chain([MORE]).collect();
         let pinned: Vec<&str> = groups.last().expect("the window's controls").iter().map(|tool| tool.label).collect();
@@ -6426,6 +6449,22 @@ mod tests {
                 "at {width} points a button starts at {leftmost}, under the name, which ends at {}",
                 name.right()
             );
+            // The trail gives way to the buttons rather than running on under
+            // them, and on a wide window it is there to give way at all.
+            let trail: Vec<&(String, egui::Rect)> = texts
+                .iter()
+                .filter(|(text, rect)| (rect.center().y - name.center().y).abs() < name.height() && text.contains("falls-at-dawn"))
+                .collect();
+            for (text, rect) in &trail {
+                assert!(
+                    rect.right() <= leftmost,
+                    "at {width} points the trail {text:?} ends at {}, under a button starting at {leftmost}",
+                    rect.right()
+                );
+            }
+            if width >= 1600.0 {
+                assert!(!trail.is_empty(), "no trail at {width} points, where there is room for one");
+            }
             for label in &pinned {
                 assert!(on_bar(&texts, label).is_some(), "at {width} points {label:?} left the bar");
             }
@@ -6540,9 +6579,10 @@ mod tests {
         // viewer could never be quit with the key at all.
         assert!(interface.close_menu(), "Esc found no menu to close");
         assert!(!interface.menu_open());
+        // And the bar goes at once, with the hand still where it was: found
+        // live, where it stayed down over the picture until the pointer moved.
+        assert!(!interface.toolbar_shown, "the toolbar stayed down after its menu was put away");
         assert!(!interface.close_menu(), "a menu that is gone still swallowed Esc");
-        interface.follow_pointer(Some((more.center().x, 300.0)));
-        assert!(!interface.toolbar_shown, "the toolbar stayed down after its menu closed");
     }
 
     /// An item chosen low in the menu lets the bar go at once, rather than
