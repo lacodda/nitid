@@ -11,7 +11,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use wgpu::util::DeviceExt;
 
-use crate::color::{CURVE_SAMPLES, ColorTransform};
+use moxcms::ColorProfile;
+
+use crate::color::{self, CURVE_SAMPLES, Source};
 use crate::hdr::{self, Output};
 use crate::image_source::{DecodedImage, Depth, Orientation};
 use crate::tiles::{self, Grid, Span, Tile};
@@ -271,10 +273,10 @@ impl Default for Thresholds {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct ColourUniform {
+    /// Linear source light to linear light in the screen's primaries, for the
+    /// screen about to be drawn, by columns. Always applied: the identity
+    /// costs one multiply per pixel and changes nothing, exactly.
     matrix: [[f32; 4]; 3],
-    /// Non-zero when a conversion is needed. Named to match the shader, where
-    /// `active` turned out to be a reserved WGSL keyword.
-    convert: u32,
     encode_srgb: u32,
     /// Non-zero when the surface carries extended-range linear light, where
     /// values above 1.0 are brighter than SDR white rather than an overflow to
@@ -286,43 +288,41 @@ struct ColourUniform {
     zebra: u32,
     /// Non-zero when the texture hands the shader linear light rather than
     /// the file's stored values — an `*Srgb` texture, which the hardware
-    /// linearises on sampling. The zebra undoes that to judge the values the
-    /// file actually holds.
+    /// linearises on sampling. The shader then skips the picture's curves,
+    /// and the zebra undoes the linearising to judge the values the file
+    /// actually holds.
     sampled_is_linear: u32,
     /// At or above this fraction of full scale the zebra calls a highlight
     /// blown, and at or below `clip_low` it calls a shadow blocked. Both are
     /// judged on the file's own stored values (ADR 0019).
-    ///
-    /// These two occupy what used to be declared padding: WGSL rounds the
-    /// struct's size up to its 16-byte alignment and `#[repr(C)]` does not,
-    /// so the six `u32` after the 48-byte matrix come to 72 and these reach
-    /// the 80 both languages agree on.
     clip_high: f32,
     clip_low: f32,
+    /// WGSL rounds the struct's size up to its 16-byte alignment and
+    /// `#[repr(C)]` does not: the five `u32` and two `f32` after the 48-byte
+    /// matrix come to 76, and this reaches the 80 both languages agree on.
+    _padding: u32,
 }
 
 impl ColourUniform {
-    /// `depth` is the depth of the texture as uploaded — a sixteen-bit texture
-    /// has no `*Srgb` variant, so the hardware cannot decode it on sampling
-    /// and the shader's curves must, even when the transform itself would
-    /// change nothing. The identity transform carries the sRGB curve for
-    /// exactly this.
-    fn new(transform: &ColorTransform, output: Output, depth: Depth, backdrop: Backdrop, zebra: bool, thresholds: Thresholds) -> Self {
-        // WGSL stores a matrix by columns, so the rows go in as columns. They
-        // used to go in as they were, the shader multiplied by the transpose,
-        // and a Display P3 photograph on an sRGB display had its white drawn
-        // pink. Only the identity, which is its own transpose, came through —
-        // which is what most screens show most of the time.
-        let mut matrix = [[0.0; 4]; 3];
-        for (row, values) in transform.matrix.iter().enumerate() {
+    /// `matrix` takes the picture's linear light into the screen's
+    /// primaries, row-major as `ColorTransform` states it; `sampled_is_linear`
+    /// says the hardware decoded the texture (see [`hardware_decodes`]).
+    fn new(matrix: [[f32; 3]; 3], sampled_is_linear: bool, output: Output, backdrop: Backdrop, zebra: bool, thresholds: Thresholds) -> Self {
+        // WGSL stores a matrix by columns, so the rows go in as columns: up to
+        // v0.46 they went in as they were, the shader multiplied by the
+        // transpose, and a Display P3 photograph on an sRGB display had its
+        // white drawn pink. Every conversion the GPU drew was wrong that way;
+        // only the identity, which is its own transpose, was not — and that
+        // is the case most screens are in, which is how it went unseen.
+        let mut padded = [[0.0; 4]; 3];
+        for (row, values) in matrix.iter().enumerate() {
             for (column, value) in values.iter().enumerate() {
-                matrix[column][row] = *value;
+                padded[column][row] = *value;
             }
         }
 
         Self {
-            matrix,
-            convert: u32::from(!transform.is_identity || depth == Depth::Sixteen),
+            matrix: padded,
             // An sRGB surface format encodes for us on write. Anything else
             // expects the shader to have done it — except an extended-range
             // linear surface, which wants the light itself.
@@ -330,14 +330,35 @@ impl ColourUniform {
             extended_range: u32::from(output.is_hdr()),
             backdrop: backdrop.code(),
             zebra: u32::from(zebra),
-            // The one case the image is uploaded into an `*Srgb` texture:
-            // eight bits with nothing to convert, where `set_image` picks
-            // `Rgba8UnormSrgb` and the hardware linearises on sampling. The
-            // same condition, written once here and once there.
-            sampled_is_linear: u32::from(depth == Depth::Eight && transform.is_identity),
+            sampled_is_linear: u32::from(sampled_is_linear),
             clip_high: thresholds.high,
             clip_low: thresholds.low,
+            _padding: 0,
         }
+    }
+}
+
+/// Whether a picture's texture is one the hardware decodes on sampling.
+///
+/// Eight bits on the sRGB curve, whatever the primaries: an `*Srgb` texture
+/// linearises for nothing, and before filtering, which is where it belongs.
+/// Sixteen bits has no `*Srgb` variant, and another curve is not the one the
+/// hardware knows; both go through the picture's own curves in the shader.
+/// Asked of the picture alone, so no screen it is shown on can disagree with
+/// the texture it was uploaded into.
+fn hardware_decodes(depth: Depth, srgb_curve: bool) -> bool {
+    depth == Depth::Eight && srgb_curve
+}
+
+/// The texture format a picture is uploaded into. The same rule as
+/// [`hardware_decodes`], stated as a format.
+fn texture_format(depth: Depth, srgb_curve: bool) -> wgpu::TextureFormat {
+    match depth {
+        Depth::Eight if hardware_decodes(depth, srgb_curve) => wgpu::TextureFormat::Rgba8UnormSrgb,
+        // The shader needs the stored values untouched so it can push them
+        // through the profile's curves.
+        Depth::Eight => wgpu::TextureFormat::Rgba8Unorm,
+        Depth::Sixteen => wgpu::TextureFormat::Rgba16Unorm,
     }
 }
 
@@ -373,10 +394,11 @@ struct Resident {
     /// The sample depth the textures were created for. A frame of another
     /// depth cannot be written into them — the formats differ.
     depth: Depth,
-    /// How this picture's colours reach the display. Kept so the uniform can
-    /// be rewritten when the surface changes under it — the same picture needs
-    /// different encoding on an SDR and an HDR surface.
-    transform: ColorTransform,
+    /// The picture's half of its colour conversion: its profile and curves.
+    /// Kept so the uniform can be rewritten for each screen — the same
+    /// picture needs another matrix on a display with another profile, and
+    /// another encoding on an HDR surface.
+    source: Source,
     colour: wgpu::Buffer,
     /// Tone curves sampled to linear light: three rows, one per channel. Held
     /// so the texture lives as long as the bind groups that read it.
@@ -430,17 +452,40 @@ struct Swapchain {
     /// screens can disagree — a television in HDR beside a laptop that is not
     /// — which is why this belongs to the swapchain and not to the device.
     output: Output,
+    /// The profile Windows has assigned to the display this window is on, as
+    /// the application last read it. Two screens disagree here too, and more
+    /// often than about HDR: a laptop panel and a television are two answers.
+    display: Arc<ColorProfile>,
 }
 
 impl Swapchain {
     /// Configure `surface` for the display it is on, as that display is now.
-    fn new(surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter, device: &wgpu::Device, size: (u32, u32)) -> (Self, Option<f32>) {
+    fn new(
+        surface: wgpu::Surface<'static>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        display: Arc<ColorProfile>,
+    ) -> (Self, Option<f32>) {
         let capabilities = surface.get_capabilities(adapter);
         let headroom = surface.display_hdr_info(adapter).tone_map_headroom();
         let output = hdr::choose(&capabilities, headroom);
         let config = configure(&capabilities, output, size);
         surface.configure(device, &config);
-        (Self { surface, config, output }, headroom)
+        (
+            Self {
+                surface,
+                config,
+                output,
+                display,
+            },
+            headroom,
+        )
+    }
+
+    /// The primaries this screen's light is converted into, as it is now.
+    fn primaries(&self) -> Arc<ColorProfile> {
+        color::primaries_for(&self.display, self.output.is_hdr())
     }
 
     fn size(&self) -> (u32, u32) {
@@ -548,6 +593,10 @@ struct Pictures {
     ///
     /// [`encode_for`]: Self::encode_for
     encoded_for: Output,
+    /// The primaries every picture's matrix is written for right now — the
+    /// other half of the same rewrite. Compared by which `Arc` it is, which
+    /// is why a display profile is handed out once per file (`Displays`).
+    converted_into: Arc<ColorProfile>,
     /// Counts changes to what the pictures look like: a new picture, a new
     /// frame of an animation, another backdrop. Not a change of encoding,
     /// which is how a picture is written to one screen rather than what it
@@ -599,8 +648,9 @@ fn tile_limit(device: &wgpu::Device) -> u32 {
 }
 
 impl Renderer {
-    /// Bring up a device on `window` and configure the swapchain.
-    pub fn new(window: Arc<winit::window::Window>, size: (u32, u32)) -> Result<Self> {
+    /// Bring up a device on `window` and configure the swapchain, for a
+    /// window on the display whose profile is `display`.
+    pub fn new(window: Arc<winit::window::Window>, size: (u32, u32), display: Arc<ColorProfile>) -> Result<Self> {
         // Enumerating every backend costs over a hundred milliseconds of
         // startup, because each one loads its driver before being rejected.
         // On Windows only DX12 matters: it is the backend that reports the
@@ -641,10 +691,10 @@ impl Renderer {
 
         crate::startup::milestone("device created");
 
-        let (main, headroom) = Swapchain::new(surface, &adapter, &device, size);
+        let (main, headroom) = Swapchain::new(surface, &adapter, &device, size, display);
         report(main.output, headroom);
 
-        let mut pictures = Pictures::new(device, queue, wide_textures, main.output);
+        let mut pictures = Pictures::new(device, queue, wide_textures, main.output, main.primaries());
         crate::startup::milestone("shader compiled");
         // Built now rather than on the first frame, so the first frame is not
         // the one that pays for it.
@@ -670,6 +720,39 @@ impl Renderer {
     /// screen that is not up.
     pub fn size(&self, screen: Screen) -> Option<(u32, u32)> {
         self.swapchain(screen).map(Swapchain::size)
+    }
+
+    /// The primaries a screen's light is converted into: its display's
+    /// profile, or scRGB's while it is in HDR. `None` for a second screen
+    /// that is not up.
+    ///
+    /// What the frames are drawn with, and so what anything else that shows
+    /// colour as the screen does — the minimap, the eyedropper, the passport
+    /// — has to use too.
+    pub fn primaries(&self, screen: Screen) -> Option<Arc<ColorProfile>> {
+        self.swapchain(screen).map(Swapchain::primaries)
+    }
+
+    /// Tell a screen which display profile it is on now. True when that is
+    /// another profile than before — the caller's cue to redraw. A screen that
+    /// is not up has nothing to be told.
+    ///
+    /// Nothing is uploaded and no uniform is written here: the next frame for
+    /// that screen sees primaries other than the ones the pictures were last
+    /// written for, and rewrites them (`Pictures::encode_for`).
+    pub fn set_display(&mut self, screen: Screen, display: Arc<ColorProfile>) -> bool {
+        let swapchain = match screen {
+            Screen::Main => &mut self.main,
+            Screen::Second => match self.second.as_mut() {
+                Some(second) => second,
+                None => return false,
+            },
+        };
+        if Arc::ptr_eq(&swapchain.display, &display) {
+            return false;
+        }
+        swapchain.display = display;
+        true
     }
 
     /// What shows through a transparent pixel.
@@ -784,8 +867,8 @@ impl Renderer {
     /// The pictures are already resident here, so the other display shows
     /// them without a second upload; only the surface is new, and it is
     /// configured for its own display — which may be in HDR when the main one
-    /// is not.
-    pub fn open_second(&mut self, window: Arc<winit::window::Window>, size: (u32, u32)) -> Result<()> {
+    /// is not, and has a profile of its own, `display`.
+    pub fn open_second(&mut self, window: Arc<winit::window::Window>, size: (u32, u32), display: Arc<ColorProfile>) -> Result<()> {
         let surface = self
             .instance
             .create_surface(window)
@@ -798,7 +881,7 @@ impl Renderer {
             self.adapter.is_surface_supported(&surface),
             "the graphics adapter cannot draw to the other display"
         );
-        let (second, _) = Swapchain::new(surface, &self.adapter, &self.pictures.device, size);
+        let (second, _) = Swapchain::new(surface, &self.adapter, &self.pictures.device, size, display);
         self.pictures.pipeline_for(second.output.format);
         self.second = Some(second);
         Ok(())
@@ -814,18 +897,19 @@ impl Renderer {
 
     /// Upload a decoded image, replacing whatever was shown before.
     ///
-    /// `transform` says how the image's colours reach the display. When it is
-    /// the identity the texture is created as sRGB and the hardware does the
-    /// decoding for free; when a real conversion is needed the raw values are
-    /// uploaded instead, because the shader has to apply the image's own tone
-    /// curves rather than assume sRGB.
-    pub fn set_image(&mut self, image: &DecodedImage, transform: &ColorTransform) {
-        self.pictures.set_image(image, transform);
+    /// `profile` is what the file says its numbers mean, `None` for an
+    /// untagged one. Only the picture's half of the conversion is settled
+    /// here — its curves, and so its texture: eight bits on the sRGB curve go
+    /// into an sRGB texture and the hardware decodes for free, anything else
+    /// keeps its raw values for the shader's curves. Which display it is
+    /// converted for is each screen's, decided frame by frame.
+    pub fn set_image(&mut self, image: &DecodedImage, profile: Option<&ColorProfile>) {
+        self.pictures.set_image(image, profile);
     }
 
     /// Put a picture beside the main one, for a comparison.
-    pub fn set_pinned(&mut self, image: &DecodedImage, transform: &ColorTransform) {
-        self.pictures.set_pinned(image, transform);
+    pub fn set_pinned(&mut self, image: &DecodedImage, profile: Option<&ColorProfile>) {
+        self.pictures.set_pinned(image, profile);
     }
 
     /// Hold the picture that is up as the pinned one, and leave the main slot
@@ -891,10 +975,10 @@ impl Renderer {
             // ready: skip it and wait for the next redraw request.
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation => return Ok(()),
         };
-        let (size, output) = (swapchain.size(), swapchain.output);
+        let (size, output, display) = (swapchain.size(), swapchain.output, Arc::clone(&swapchain.display));
 
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.pictures.draw_into(&target, size, output, panes);
+        let mut encoder = self.pictures.draw_into(&target, size, output, &display, panes);
 
         // The interface goes into the same encoder, so it and the picture it
         // sits on reach the screen in one frame rather than as two.
@@ -926,8 +1010,8 @@ impl Renderer {
 
 impl Pictures {
     /// Everything a picture is drawn with, on `device`, with the uniforms of
-    /// pictures to come written for `output`.
-    fn new(device: wgpu::Device, queue: wgpu::Queue, wide_textures: bool, output: Output) -> Self {
+    /// pictures to come written for `output` and converted into `primaries`.
+    fn new(device: wgpu::Device, queue: wgpu::Queue, wide_textures: bool, output: Output, primaries: Arc<ColorProfile>) -> Self {
         let tile_limit = tile_limit(&device);
         let layout = bind_group_layout(&device);
 
@@ -983,6 +1067,7 @@ impl Pictures {
             main: None,
             pinned: None,
             encoded_for: output,
+            converted_into: primaries,
             generation: 0,
         }
     }
@@ -1035,44 +1120,53 @@ impl Pictures {
     ///
     /// The one place that builds it for the live state, so a caller cannot
     /// write a uniform that disagrees with the fields here. Every picture
-    /// that is up is rewritten, each from its own transform and depth: a
+    /// that is up is rewritten, each from its own source and depth: a
     /// backdrop chosen while two are compared belongs to both panes.
     fn write_colour(&self) {
         for resident in [self.main.as_ref(), self.pinned.as_ref()].into_iter().flatten() {
-            let uniform = ColourUniform::new(
-                &resident.transform,
-                self.encoded_for,
-                resident.depth,
-                self.backdrop,
-                self.zebra,
-                self.thresholds,
-            );
+            let uniform = self.uniform_for(&resident.source, resident.depth);
             self.queue.write_buffer(&resident.colour, 0, bytemuck::bytes_of(&uniform));
         }
     }
 
-    /// Write every picture's uniform for `output`, if it is not already.
+    /// One picture's uniform for the screen the uniforms are written for.
+    fn uniform_for(&self, source: &Source, depth: Depth) -> ColourUniform {
+        ColourUniform::new(
+            source.matrix_into(&self.converted_into),
+            hardware_decodes(depth, source.srgb_curve),
+            self.encoded_for,
+            self.backdrop,
+            self.zebra,
+            self.thresholds,
+        )
+    }
+
+    /// Write every picture's uniform for a screen with `output` on the
+    /// display whose profile is `display`, if it is not written for one
+    /// already.
     ///
     /// Called before each screen's frame is recorded. The same picture needs
     /// a different encoding on an sRGB surface, on one the shader encodes
-    /// for, and on an HDR one; with two screens of two kinds, the uniform is
-    /// rewritten every time the screen being drawn changes kind, and not at
-    /// all while it does not.
-    fn encode_for(&mut self, output: Output) {
-        if self.encoded_for == output {
+    /// for, and on an HDR one, and a different matrix on each display
+    /// profile; with two screens that differ, the uniform is rewritten every
+    /// time the screen being drawn changes, and not at all while it does not.
+    fn encode_for(&mut self, output: Output, display: &Arc<ColorProfile>) {
+        let primaries = color::primaries_for(display, output.is_hdr());
+        if self.encoded_for == output && Arc::ptr_eq(&self.converted_into, &primaries) {
             return;
         }
         self.encoded_for = output;
+        self.converted_into = primaries;
         self.write_colour();
     }
 
-    fn set_image(&mut self, image: &DecodedImage, transform: &ColorTransform) {
-        self.main = self.resident(image, transform);
+    fn set_image(&mut self, image: &DecodedImage, profile: Option<&ColorProfile>) {
+        self.main = self.resident(image, Source::of(profile));
         self.changed();
     }
 
-    fn set_pinned(&mut self, image: &DecodedImage, transform: &ColorTransform) {
-        self.pinned = self.resident(image, transform);
+    fn set_pinned(&mut self, image: &DecodedImage, profile: Option<&ColorProfile>) {
+        self.pinned = self.resident(image, Source::of(profile));
         self.changed();
     }
 
@@ -1092,7 +1186,7 @@ impl Pictures {
     /// decoder handed over a buffer shorter than it promised; either way the
     /// slot is left empty rather than given a texture the driver would reject
     /// or a torn picture.
-    fn resident(&self, image: &DecodedImage, transform: &ColorTransform) -> Option<Resident> {
+    fn resident(&self, image: &DecodedImage, source: Source) -> Option<Resident> {
         let size = (image.width.max(1), image.height.max(1));
 
         // A wide image on a device without wide textures is narrowed here,
@@ -1109,18 +1203,9 @@ impl Pictures {
             depth => (&image.pixels, depth),
         };
 
-        let format = match (depth, transform.is_identity) {
-            // The hardware linearises sRGB on sampling, which is both free
-            // and filtered correctly.
-            (Depth::Eight, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
-            // The shader needs the stored values untouched so it can push
-            // them through the profile's curves.
-            (Depth::Eight, false) => wgpu::TextureFormat::Rgba8Unorm,
-            // No `*Srgb` variant exists at sixteen bits, so the shader's
-            // curves decode this whatever the transform says — that is the
-            // `depth` handed to `ColourUniform` below.
-            (Depth::Sixteen, _) => wgpu::TextureFormat::Rgba16Unorm,
-        };
+        // Decided by the picture alone — its depth and its curve — so a
+        // texture never has to be uploaded again for another screen.
+        let format = texture_format(depth, source.srgb_curve);
 
         // Past the device's side limit an image becomes several textures. The
         // limit has to be respected rather than discovered: an oversize
@@ -1150,18 +1235,11 @@ impl Pictures {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.write_curves(&curves, transform);
+        self.write_curves(&curves, &source.decode);
         let curves_view = curves.create_view(&wgpu::TextureViewDescriptor::default());
         let colour = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("nitid colour"),
-            contents: bytemuck::bytes_of(&ColourUniform::new(
-                transform,
-                self.encoded_for,
-                depth,
-                self.backdrop,
-                self.zebra,
-                self.thresholds,
-            )),
+            contents: bytemuck::bytes_of(&self.uniform_for(&source, depth)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -1257,7 +1335,7 @@ impl Pictures {
             tiles: uploads,
             size,
             depth,
-            transform: transform.clone(),
+            source,
             colour,
             _curves: curves,
         })
@@ -1319,8 +1397,8 @@ impl Pictures {
     }
 
     /// Upload the sampled tone curves the shader reads.
-    fn write_curves(&self, curves: &wgpu::Texture, transform: &ColorTransform) {
-        let halves: Vec<half::f16> = transform.decode.iter().map(|value| half::f16::from_f32(*value)).collect();
+    fn write_curves(&self, curves: &wgpu::Texture, decode: &[f32]) {
+        let halves: Vec<half::f16> = decode.iter().map(|value| half::f16::from_f32(*value)).collect();
 
         self.queue.write_texture(
             curves.as_image_copy(),
@@ -1339,15 +1417,23 @@ impl Pictures {
     }
 
     /// Record the image pass for one screen into a fresh encoder, drawing onto
-    /// `target`, which is `size` pixels and wants `output`.
+    /// `target`, which is `size` pixels, wants `output` and is on the display
+    /// whose profile is `display`.
     ///
     /// Split out of `render` so a test can point the same code at a texture it
     /// reads back: the swapchain is the one thing an offscreen test cannot
     /// have, and everything worth checking — where each tile lands, what it
-    /// samples, how it is encoded for this screen — is on this side of that
-    /// line.
-    fn draw_into(&mut self, target: &wgpu::TextureView, size: (u32, u32), output: Output, panes: &[Pane<'_>]) -> wgpu::CommandEncoder {
-        self.encode_for(output);
+    /// samples, how it is converted and encoded for this screen — is on this
+    /// side of that line.
+    fn draw_into(
+        &mut self,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        output: Output,
+        display: &Arc<ColorProfile>,
+        panes: &[Pane<'_>],
+    ) -> wgpu::CommandEncoder {
+        self.encode_for(output, display);
         let pipeline = self.pipeline_for(output.format);
 
         // Each picture's placement is written for the pane it is drawn in.
@@ -1590,6 +1676,24 @@ fn build_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::{ColorTransform, is_near_srgb_curve};
+
+    /// The uniform a picture drawn through `transform` gets: the production
+    /// constructor, fed the way `Pictures` feeds it — the matrix, and whether
+    /// the texture `texture_format` picks for this depth and curve is one the
+    /// hardware decodes.
+    fn uniform(transform: &ColorTransform, output: Output, depth: Depth, backdrop: Backdrop, zebra: bool, thresholds: Thresholds) -> ColourUniform {
+        ColourUniform::new(
+            transform.matrix,
+            hardware_decodes(depth, is_near_srgb_curve(&transform.decode)),
+            output,
+            backdrop,
+            zebra,
+            thresholds,
+        )
+    }
+
+    const IDENTITY_ROWS: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
     /// The shader is compiled by the driver at startup, so a mistake in it is
     /// a crash on launch rather than a build failure. Parsing it here turns
@@ -1722,11 +1826,44 @@ mod tests {
 
     #[test]
     fn the_colour_uniform_matches_the_shader_layout() {
-        // mat3x3 with 16-byte aligned columns (48 bytes), then six u32 and
-        // the two zebra thresholds, which come to the struct's own 16-byte
-        // alignment exactly.
+        // mat3x3 with 16-byte aligned columns (48 bytes), then five u32, the
+        // two zebra thresholds and the padding to the struct's own 16-byte
+        // alignment.
         assert_eq!(std::mem::size_of::<ColourUniform>(), 80);
         assert_eq!(std::mem::size_of::<ColourUniform>() % 16, 0, "WGSL rounds the struct up; the two must agree");
+
+        // And field by field, as the shader compiler lays the struct out: a
+        // field dropped or moved on one side only compiles on both and hands
+        // the shader the wrong numbers — a flag read as a threshold.
+        let module = naga::front::wgsl::parse_str(include_str!("gpu/shader.wgsl")).expect("the shader should parse");
+        let (members, span) = module
+            .types
+            .iter()
+            .find_map(|(_, declared)| match (&declared.name, &declared.inner) {
+                (Some(name), naga::TypeInner::Struct { members, span }) if name == "Colour" => Some((members.clone(), *span)),
+                _ => None,
+            })
+            .expect("the shader declares `Colour`");
+        assert_eq!(span as usize, std::mem::size_of::<ColourUniform>(), "the two structs are of different sizes");
+        let shader: Vec<(String, usize)> = members
+            .iter()
+            .map(|member| (member.name.clone().unwrap_or_default(), member.offset as usize))
+            .collect();
+        let rust: Vec<(String, usize)> = [
+            ("matrix", std::mem::offset_of!(ColourUniform, matrix)),
+            ("encode_srgb", std::mem::offset_of!(ColourUniform, encode_srgb)),
+            ("extended_range", std::mem::offset_of!(ColourUniform, extended_range)),
+            ("backdrop", std::mem::offset_of!(ColourUniform, backdrop)),
+            ("zebra", std::mem::offset_of!(ColourUniform, zebra)),
+            ("sampled_is_linear", std::mem::offset_of!(ColourUniform, sampled_is_linear)),
+            ("clip_high", std::mem::offset_of!(ColourUniform, clip_high)),
+            ("clip_low", std::mem::offset_of!(ColourUniform, clip_low)),
+            ("padding", std::mem::offset_of!(ColourUniform, _padding)),
+        ]
+        .into_iter()
+        .map(|(name, offset)| (name.to_string(), offset))
+        .collect();
+        assert_eq!(shader, rust, "the shader and the Rust side lay `Colour` out differently");
     }
 
     /// The thresholds the settings choose are the ones the shader is handed.
@@ -1736,7 +1873,7 @@ mod tests {
     /// everything at or above 0.0 would paint the whole picture.
     #[test]
     fn the_zebra_thresholds_reach_the_shader() {
-        let uniform = ColourUniform::new(
+        let chosen = uniform(
             &ColorTransform::identity(),
             srgb_surface(),
             Depth::Eight,
@@ -1744,12 +1881,12 @@ mod tests {
             true,
             Thresholds { high: 0.9, low: 0.1 },
         );
-        assert_eq!(uniform.clip_high, 0.9);
-        assert_eq!(uniform.clip_low, 0.1);
+        assert_eq!(chosen.clip_high, 0.9);
+        assert_eq!(chosen.clip_low, 0.1);
 
         // And the default is the pair the zebra judged by before it was a
         // setting, not zero.
-        let default = ColourUniform::new(
+        let default = uniform(
             &ColorTransform::identity(),
             srgb_surface(),
             Depth::Eight,
@@ -1949,11 +2086,11 @@ mod tests {
     #[test]
     fn turning_the_zebra_on_changes_nothing_else_in_the_uniform() {
         let transform = wide_gamut_transform();
-        let off = ColourUniform::new(&transform, srgb_surface(), Depth::Eight, Backdrop::default(), false, Thresholds::default());
-        let on = ColourUniform::new(&transform, srgb_surface(), Depth::Eight, Backdrop::default(), true, Thresholds::default());
+        let off = uniform(&transform, srgb_surface(), Depth::Eight, Backdrop::default(), false, Thresholds::default());
+        let on = uniform(&transform, srgb_surface(), Depth::Eight, Backdrop::default(), true, Thresholds::default());
 
         assert_eq!((off.zebra, on.zebra), (0, 1), "the flag does not reach the shader");
-        assert_eq!(off.convert, on.convert);
+        assert_eq!(off.sampled_is_linear, on.sampled_is_linear);
         assert_eq!(off.encode_srgb, on.encode_srgb);
         assert_eq!(off.extended_range, on.extended_range);
         assert_eq!(off.backdrop, on.backdrop);
@@ -1961,12 +2098,13 @@ mod tests {
     }
 
     /// The shader is told whether the texture handed it linear light, and it
-    /// is true for exactly one case: eight bits with nothing to convert, which
-    /// is the `*Srgb` texture `set_image` picks. Getting this wrong reads the
-    /// wrong numbers and marks the wrong pixels.
+    /// is true for exactly one case: eight bits on the sRGB curve, which is
+    /// the `*Srgb` texture `set_image` picks — whatever the primaries, since
+    /// the matrix is applied either way. Getting this wrong decodes twice or
+    /// not at all, and marks the wrong pixels.
     #[test]
     fn the_shader_is_told_when_the_hardware_linearised() {
-        let srgb_texture = ColourUniform::new(
+        let srgb_texture = uniform(
             &ColorTransform::identity(),
             srgb_surface(),
             Depth::Eight,
@@ -1974,10 +2112,11 @@ mod tests {
             true,
             Thresholds::default(),
         );
-        assert_eq!(srgb_texture.sampled_is_linear, 1, "the one hardware-linearised case was not declared");
+        assert_eq!(srgb_texture.sampled_is_linear, 1, "an untouched picture was not declared linearised");
 
-        // A conversion means a plain `Rgba8Unorm` texture: raw values.
-        let converted = ColourUniform::new(
+        // Display P3 is on the sRGB curve: the hardware decodes it too, and
+        // only the matrix is the shader's.
+        let converted = uniform(
             &wide_gamut_transform(),
             srgb_surface(),
             Depth::Eight,
@@ -1985,10 +2124,23 @@ mod tests {
             true,
             Thresholds::default(),
         );
-        assert_eq!(converted.sampled_is_linear, 0, "a plain texture was reported as linearised");
+        assert_eq!(converted.sampled_is_linear, 1, "a picture on the sRGB curve was not declared linearised");
+        assert_eq!(texture_format(Depth::Eight, true), wgpu::TextureFormat::Rgba8UnormSrgb);
+
+        // Another curve means a plain `Rgba8Unorm` texture: raw values.
+        let gamma = uniform(
+            &ColorTransform::new(&moxcms::ColorProfile::new_adobe_rgb(), &moxcms::ColorProfile::new_srgb()),
+            srgb_surface(),
+            Depth::Eight,
+            Backdrop::default(),
+            true,
+            Thresholds::default(),
+        );
+        assert_eq!(gamma.sampled_is_linear, 0, "a plain texture was reported as linearised");
+        assert_eq!(texture_format(Depth::Eight, false), wgpu::TextureFormat::Rgba8Unorm);
 
         // Sixteen bits has no `*Srgb` variant at all.
-        let wide = ColourUniform::new(
+        let wide = uniform(
             &ColorTransform::identity(),
             srgb_surface(),
             Depth::Sixteen,
@@ -2001,7 +2153,7 @@ mod tests {
 
     #[test]
     fn an_identity_transform_asks_the_shader_to_do_nothing() {
-        let uniform = ColourUniform::new(
+        let uniform = uniform(
             &ColorTransform::identity(),
             srgb_surface(),
             Depth::Eight,
@@ -2009,14 +2161,15 @@ mod tests {
             false,
             Thresholds::default(),
         );
-        assert_eq!(uniform.convert, 0);
+        assert_eq!(uniform.matrix, IDENTITY_ROWS);
+        assert_eq!(uniform.sampled_is_linear, 1, "the hardware decodes it, so the shader's curves must not");
         assert_eq!(uniform.encode_srgb, 0);
         assert_eq!(uniform.extended_range, 0);
     }
 
     #[test]
     fn a_conversion_onto_an_srgb_surface_leaves_encoding_to_the_hardware() {
-        let uniform = ColourUniform::new(
+        let uniform = uniform(
             &wide_gamut_transform(),
             srgb_surface(),
             Depth::Eight,
@@ -2025,7 +2178,7 @@ mod tests {
             Thresholds::default(),
         );
 
-        assert_eq!(uniform.convert, 1);
+        assert_ne!(uniform.matrix, IDENTITY_ROWS);
         // An sRGB surface encodes on write; doing it in the shader too would
         // apply the curve twice and wash the image out.
         assert_eq!(uniform.encode_srgb, 0);
@@ -2039,7 +2192,7 @@ mod tests {
         // surface expecting sRGB — dark, and only on hardware nitid had not
         // met.
         assert_eq!(
-            ColourUniform::new(
+            uniform(
                 &wide_gamut_transform(),
                 plain_surface(),
                 Depth::Eight,
@@ -2051,7 +2204,7 @@ mod tests {
             1
         );
         assert_eq!(
-            ColourUniform::new(
+            uniform(
                 &ColorTransform::identity(),
                 plain_surface(),
                 Depth::Eight,
@@ -2067,7 +2220,7 @@ mod tests {
     #[test]
     fn an_extended_range_surface_is_given_light_rather_than_an_encoding() {
         for transform in [ColorTransform::identity(), wide_gamut_transform()] {
-            let uniform = ColourUniform::new(&transform, hdr_surface(), Depth::Eight, Backdrop::default(), false, Thresholds::default());
+            let uniform = uniform(&transform, hdr_surface(), Depth::Eight, Backdrop::default(), false, Thresholds::default());
 
             assert_eq!(uniform.extended_range, 1);
             // Encoding here would apply a transfer function the surface does
@@ -2241,11 +2394,7 @@ mod tests {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: match (depth, transform.is_identity) {
-                (Depth::Eight, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
-                (Depth::Eight, false) => wgpu::TextureFormat::Rgba8Unorm,
-                (Depth::Sixteen, _) => wgpu::TextureFormat::Rgba16Unorm,
-            },
+            format: texture_format(depth, is_near_srgb_curve(&transform.decode)),
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -2298,7 +2447,7 @@ mod tests {
         });
         let colour = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: bytemuck::bytes_of(&ColourUniform::new(transform, output, depth, backdrop, zebra, Thresholds::default())),
+            contents: bytemuck::bytes_of(&uniform(transform, output, depth, backdrop, zebra, Thresholds::default())),
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
@@ -2629,14 +2778,7 @@ mod tests {
         });
         let colour = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: bytemuck::bytes_of(&ColourUniform::new(
-                &transform,
-                output,
-                Depth::Eight,
-                Backdrop::default(),
-                false,
-                Thresholds::default(),
-            )),
+            contents: bytemuck::bytes_of(&uniform(&transform, output, Depth::Eight, Backdrop::default(), false, Thresholds::default())),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2859,14 +3001,7 @@ mod tests {
         let curve_sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let colour = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: bytemuck::bytes_of(&ColourUniform::new(
-                &transform,
-                output,
-                Depth::Eight,
-                Backdrop::default(),
-                false,
-                Thresholds::default(),
-            )),
+            contents: bytemuck::bytes_of(&uniform(&transform, output, Depth::Eight, Backdrop::default(), false, Thresholds::default())),
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
@@ -3357,14 +3492,20 @@ mod tests {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-        Some(Pictures::new(device, queue, false, output))
+        Some(Pictures::new(device, queue, false, output, color::assumed_srgb()))
     }
 
     /// Draw the picture `pictures` has up onto a fresh one-row target that
-    /// wants `output`, through `draw_into` — the code a screen's frame runs —
-    /// and read back what landed, as stored: encoded on a plain surface,
-    /// linear light on the others.
+    /// wants `output`, on an sRGB display.
     fn draw_screen(pictures: &mut Pictures, output: Output, width: u32) -> Option<Vec<[f32; 4]>> {
+        draw_screen_on(pictures, output, &color::assumed_srgb(), width)
+    }
+
+    /// The same, on the display whose profile is `display`, through
+    /// `draw_into` — the code a screen's frame runs — and read back what
+    /// landed, as stored: encoded on a plain surface, linear light on the
+    /// others.
+    fn draw_screen_on(pictures: &mut Pictures, output: Output, display: &Arc<ColorProfile>, width: u32) -> Option<Vec<[f32; 4]>> {
         let size = pictures.main.as_ref()?.size;
         let view = View::new(size, (width, 1), 1.0);
         let pane = Pane {
@@ -3398,7 +3539,7 @@ mod tests {
             mapped_at_creation: false,
         });
 
-        let mut encoder = pictures.draw_into(&target_view, (width, 1), output, &[pane]);
+        let mut encoder = pictures.draw_into(&target_view, (width, 1), output, display, &[pane]);
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -3441,30 +3582,6 @@ mod tests {
         )
     }
 
-    /// White is white in every space: a conversion moves the primaries and
-    /// never the white point between them, so a white picture in another
-    /// space is white on any display.
-    ///
-    /// The shader multiplied by the transpose of the matrix it was given,
-    /// which keeps the identity and nothing else, and white in Display P3
-    /// came out pink on an sRGB display. Both texture paths — the sRGB curve
-    /// and a gamma — go through the same matrix.
-    #[test]
-    fn white_stays_white_through_a_conversion() {
-        let Some(mut pictures) = headless(srgb_surface()) else {
-            eprintln!("skipping: no device here");
-            return;
-        };
-        let display = moxcms::ColorProfile::new_srgb();
-        for space in [moxcms::ColorProfile::new_display_p3(), moxcms::ColorProfile::new_adobe_rgb()] {
-            pictures.set_image(&grey(255, 4), &ColorTransform::for_image(Some(&space), &display));
-            let shown = draw_screen(&mut pictures, srgb_surface(), 4).expect("a frame");
-            for (channel, value) in shown[0][..3].iter().enumerate() {
-                assert!((value - 1.0).abs() < 0.01, "white came out as {:?}: channel {channel} is {value}", shown[0]);
-            }
-        }
-    }
-
     fn grey(level: u8, width: u32) -> DecodedImage {
         DecodedImage {
             width,
@@ -3488,7 +3605,7 @@ mod tests {
             eprintln!("skipping: no device here");
             return;
         };
-        pictures.set_image(&grey(128, 4), &ColorTransform::identity());
+        pictures.set_image(&grey(128, 4), None);
 
         let light = srgb_to_linear(128.0 / 255.0);
         let first = draw_screen(&mut pictures, srgb_surface(), 4).expect("a frame for the sRGB screen");
@@ -3504,6 +3621,122 @@ mod tests {
         assert_eq!(first, again, "the sRGB screen's second frame was encoded for the other screen");
     }
 
+    /// A picture in Display P3, one colour all over: well inside both an sRGB
+    /// display's gamut and a P3 one's, so neither screen clips it and the two
+    /// differ by the conversion alone.
+    const P3_STORED: [u8; 3] = [200, 120, 80];
+
+    fn in_p3(width: u32) -> DecodedImage {
+        DecodedImage {
+            width,
+            height: 1,
+            depth: Depth::Eight,
+            pixels: [P3_STORED[0], P3_STORED[1], P3_STORED[2], 255].repeat(width as usize),
+        }
+    }
+
+    /// The light the file's numbers stand for, in the file's own primaries.
+    fn p3_light() -> [f32; 3] {
+        P3_STORED.map(|value| srgb_to_linear(f32::from(value) / 255.0))
+    }
+
+    /// The same light in sRGB's primaries, by the CPU's own arithmetic.
+    fn p3_light_in_srgb() -> [f32; 3] {
+        ColorTransform::new(&moxcms::ColorProfile::new_display_p3(), &moxcms::ColorProfile::new_srgb()).to_display(p3_light())
+    }
+
+    fn assert_shows(shown: [f32; 3], wanted: [f32; 3], what: &str) {
+        for channel in 0..3 {
+            assert!(
+                (shown[channel] - wanted[channel]).abs() < 0.01,
+                "{what}: channel {channel} shows {shown:?}, wanted {wanted:?}"
+            );
+        }
+    }
+
+    /// One picture on two screens on two displays: each frame is converted
+    /// for the profile of the display it is drawn for.
+    ///
+    /// Both screens are the same kind of surface, so an encoding-only rewrite
+    /// would not notice the second is another display — which is exactly how
+    /// a television and a laptop were both converted for the primary
+    /// display's profile up to v0.46. Drawn laptop, television, laptop: the
+    /// last must not carry the television's matrix.
+    #[test]
+    fn a_picture_is_converted_for_the_display_each_screen_is_on() {
+        let Some(mut pictures) = headless(srgb_surface()) else {
+            eprintln!("skipping: no device here");
+            return;
+        };
+        let p3 = moxcms::ColorProfile::new_display_p3();
+        pictures.set_image(&in_p3(4), Some(&p3));
+
+        let laptop = color::assumed_srgb();
+        let television = Arc::new(p3.clone());
+        let on_laptop = draw_screen_on(&mut pictures, srgb_surface(), &laptop, 4).expect("a frame for the laptop");
+        let on_television = draw_screen_on(&mut pictures, srgb_surface(), &television, 4).expect("a frame for the television");
+        let laptop_again = draw_screen_on(&mut pictures, srgb_surface(), &laptop, 4).expect("a second frame for the laptop");
+
+        // The target is `Bgra8UnormSrgb`: blue first.
+        let rgb = |pixel: [f32; 4]| [pixel[2], pixel[1], pixel[0]];
+        assert_shows(rgb(on_laptop[0]), p3_light_in_srgb(), "the sRGB laptop");
+        assert_shows(rgb(on_television[0]), p3_light(), "the Display P3 television, which needs no conversion");
+        assert!(
+            (rgb(on_laptop[0])[0] - rgb(on_television[0])[0]).abs() > 0.05,
+            "the two displays were shown the same colours"
+        );
+        assert_eq!(
+            on_laptop, laptop_again,
+            "the laptop's frame after the television's was converted for the television"
+        );
+    }
+
+    /// White is white in every space: a conversion moves the primaries and
+    /// never the white point between them, so a white picture in another
+    /// space is white on any display.
+    ///
+    /// The check the shader failed until v0.47: it multiplied by the
+    /// transpose of the matrix it was given, which keeps the identity and
+    /// nothing else, and white in Display P3 came out pink on an sRGB
+    /// display. Both texture paths — the sRGB curve, which the hardware
+    /// decodes, and a gamma, which the shader's curves do.
+    #[test]
+    fn white_stays_white_through_a_conversion() {
+        let Some(mut pictures) = headless(srgb_surface()) else {
+            eprintln!("skipping: no device here");
+            return;
+        };
+        let laptop = color::assumed_srgb();
+        for space in [moxcms::ColorProfile::new_display_p3(), moxcms::ColorProfile::new_adobe_rgb()] {
+            pictures.set_image(&grey(255, 4), Some(&space));
+            let shown = draw_screen_on(&mut pictures, srgb_surface(), &laptop, 4).expect("a frame");
+            for (channel, value) in shown[0][..3].iter().enumerate() {
+                assert!((value - 1.0).abs() < 0.01, "white came out as {:?}: channel {channel} is {value}", shown[0]);
+            }
+        }
+    }
+
+    /// An HDR screen is scRGB, whatever panel it is: a picture is converted
+    /// into BT.709 primaries there, and the compositor takes it from there.
+    /// The same display out of HDR is converted into its own profile.
+    #[test]
+    fn an_hdr_screen_is_converted_into_scrgb_whatever_the_panel() {
+        let Some(mut pictures) = headless(srgb_surface()) else {
+            eprintln!("skipping: no device here");
+            return;
+        };
+        let p3 = moxcms::ColorProfile::new_display_p3();
+        pictures.set_image(&in_p3(4), Some(&p3));
+        let panel = Arc::new(p3);
+
+        let in_hdr = draw_screen_on(&mut pictures, hdr_surface(), &panel, 4).expect("a frame in HDR");
+        // `Rgba16Float`: red first.
+        assert_shows([in_hdr[0][0], in_hdr[0][1], in_hdr[0][2]], p3_light_in_srgb(), "the HDR screen");
+
+        let out_of_hdr = draw_screen_on(&mut pictures, srgb_surface(), &panel, 4).expect("a frame out of HDR");
+        assert_shows([out_of_hdr[0][2], out_of_hdr[0][1], out_of_hdr[0][0]], p3_light(), "the same panel out of HDR");
+    }
+
     /// Writing a picture for another screen is not a change to the picture.
     ///
     /// The second screen redraws when the count moves, so a count that moved
@@ -3516,10 +3749,13 @@ mod tests {
             eprintln!("skipping: no device here");
             return;
         };
-        pictures.set_image(&grey(200, 2), &ColorTransform::identity());
+        pictures.set_image(&grey(200, 2), None);
         let before = pictures.generation;
 
         draw_screen(&mut pictures, plain_surface(), 2);
+        draw_screen(&mut pictures, srgb_surface(), 2);
+        let television = Arc::new(moxcms::ColorProfile::new_display_p3());
+        draw_screen_on(&mut pictures, srgb_surface(), &television, 2);
         draw_screen(&mut pictures, srgb_surface(), 2);
         assert_eq!(pictures.generation, before, "drawing for another screen counted as a new picture");
 
@@ -3529,7 +3765,7 @@ mod tests {
         let after_backdrop = pictures.generation;
         pictures.set_backdrop(Backdrop::White);
         assert_eq!(pictures.generation, after_backdrop, "the same backdrop again counted as a change");
-        pictures.set_image(&grey(10, 2), &ColorTransform::identity());
+        pictures.set_image(&grey(10, 2), None);
         assert_ne!(pictures.generation, after_backdrop, "a new picture went unnoticed");
     }
 

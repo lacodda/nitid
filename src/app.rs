@@ -456,8 +456,13 @@ struct App {
     /// A way to hand a finished background count back to this thread.
     proxy: EventLoopProxy<Event>,
     config: Config,
-    /// The profile Windows has assigned to the display.
-    display_profile: ColorProfile,
+    /// The display profiles met so far, each file read once. Which one a
+    /// screen is converted for lives with that screen in the renderer; ask
+    /// [`App::primaries`] for the main one.
+    displays: color::Displays,
+    /// The display the main window was on when its profile was last asked
+    /// for, so a drag within one display asks nothing at all.
+    on_display: Option<MonitorHandle>,
     cursor: PhysicalPosition<f64>,
     dragging: bool,
     /// Files dropped on the window, collected until the batch is complete.
@@ -664,7 +669,8 @@ impl App {
             loader,
             proxy,
             config,
-            display_profile: color::display_profile(),
+            displays: color::Displays::new(),
+            on_display: None,
             cursor: PhysicalPosition::new(0.0, 0.0),
             dragging: false,
             dropped: Dropped::default(),
@@ -1006,16 +1012,17 @@ impl App {
         // the pinned picture is framed from this one, and a step that refitted
         // it would move the one to beat under the eye on every arrow key.
         let locked = self.zoom_locked || self.comparing.is_some();
+        let primaries = self.primaries();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let transform = ColorTransform::for_image(loaded.profile.as_ref(), &self.display_profile);
+        let transform = ColorTransform::for_image(loaded.profile.as_ref(), &primaries);
         startup::milestone(if transform.is_identity {
             "colour: no conversion needed"
         } else {
             "colour: converted to the display profile"
         });
-        renderer.set_image(&loaded.image, &transform);
+        renderer.set_image(&loaded.image, loaded.profile.as_ref());
 
         let view = frame_arriving(
             self.shown.as_ref().map(|shown| Previous {
@@ -1143,9 +1150,9 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        // A vector image carries no profile, so the transform is the identity
-        // one every untagged image gets.
-        renderer.set_image(&raster, &ColorTransform::identity());
+        // A vector image carries no profile, so it is passed through the way
+        // every untagged image is.
+        renderer.set_image(&raster, None);
 
         // The framing is kept: the picture is the same size on screen, drawn
         // from more pixels. Rebasing tells the view that the source resolution
@@ -1291,9 +1298,8 @@ impl App {
         pinned.format = Some(loaded.format);
         pinned.metadata = loaded.metadata.clone();
         pinned.mark = loaded.mark;
-        let transform = ColorTransform::for_image(loaded.profile.as_ref(), &self.display_profile);
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.set_pinned(&loaded.image, &transform);
+            renderer.set_pinned(&loaded.image, loaded.profile.as_ref());
         }
         pinned.pixels = Some(Pixels::File(loaded));
         self.fit_to_area();
@@ -2011,15 +2017,22 @@ impl App {
         window.set_cursor_visible(false);
 
         let size = window.inner_size();
+        // Its own display's profile: a television is not the laptop's panel.
+        let display = self.other_display_profile(Some(&monitor));
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        if let Err(error) = renderer.open_second(window.clone(), (size.width, size.height)) {
+        if let Err(error) = renderer.open_second(window.clone(), (size.width, size.height), display) {
             self.report(error);
             return;
         }
         let hdr = renderer.is_hdr(Screen::Second);
-        startup::milestone(if hdr { "other display opened, in HDR" } else { "other display opened" });
+        let primaries = renderer.primaries(Screen::Second).unwrap_or_else(color::assumed_srgb);
+        startup::milestone(&format!(
+            "other display opened{}, converting into {}",
+            if hdr { ", in HDR" } else { "" },
+            color::name_of(&primaries)
+        ));
         self.interface
             .toast(format!("{}{}", self.display_name(&monitor), if hdr { " · HDR" } else { "" }), Instant::now());
         self.presentation = Some(Presentation {
@@ -2051,6 +2064,7 @@ impl App {
 
     fn move_presentation(&mut self, monitor: MonitorHandle) {
         let name = self.display_name(&monitor);
+        let display = self.other_display_profile(Some(&monitor));
         let Some(presentation) = self.presentation.as_mut() else {
             return;
         };
@@ -2059,7 +2073,38 @@ impl App {
         }
         presentation.monitor = monitor;
         presentation.drawn = None;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_display(Screen::Second, display);
+        }
         self.interface.toast(name, Instant::now());
+    }
+
+    /// The profile the other display is converted for: the one Windows has
+    /// assigned to `monitor` — or, under `NITID_SECOND_SCREEN_PROFILE`, the
+    /// profile in the file it names, which is how a machine with one display
+    /// gives its stand-in second screen a display of another colour.
+    fn other_display_profile(&mut self, monitor: Option<&MonitorHandle>) -> Arc<ColorProfile> {
+        if let Some(profile) = second_screen_profile().and_then(|path| self.displays.read(&path)) {
+            return profile;
+        }
+        self.displays.of(monitor.and_then(MonitorHandle::name).as_deref())
+    }
+
+    /// Hand the renderer the profile of the display the other screen's window
+    /// is on now — Windows moves it when a display goes, and the profile may
+    /// have been changed while it was up.
+    fn follow_other_display_profile(&mut self) {
+        let Some(monitor) = self.presentation.as_ref().map(|presentation| presentation.window.current_monitor()) else {
+            return;
+        };
+        let display = self.other_display_profile(monitor.as_ref());
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if renderer.set_display(Screen::Second, display) {
+            let primaries = renderer.primaries(Screen::Second).unwrap_or_else(color::assumed_srgb);
+            startup::milestone(&format!("other display colour: {}", color::name_of(&primaries)));
+        }
     }
 
     /// Take the picture off the other display.
@@ -2121,10 +2166,14 @@ impl App {
             }
             WindowEvent::Moved(_) | WindowEvent::Focused(true) | WindowEvent::ScaleFactorChanged { .. } => {
                 // Asked whether or not the display changed: a move to another
-                // display of the same kind still needs a frame drawn for it.
+                // display of the same kind still needs a frame drawn for it,
+                // and that display has a profile of its own. These events are
+                // rare for a window that never moves under a pointer, so the
+                // profile is simply asked again each time.
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.follow_display(Screen::Second);
                 }
+                self.follow_other_display_profile();
                 self.forget_presentation_frame();
                 self.check_presentation_display();
             }
@@ -2570,7 +2619,7 @@ impl App {
                 // here when it lands.
                 return;
             };
-            let transform = ColorTransform::for_image(image.profile.as_ref(), &self.display_profile);
+            let transform = ColorTransform::for_image(image.profile.as_ref(), &self.primaries());
             (image.image.clone(), transform)
         };
 
@@ -2610,17 +2659,20 @@ impl App {
     /// the panel open.
     fn passport_now(&self) -> Option<crate::color::Passport> {
         let shown = self.shown.as_ref()?;
+        // What this window's screen is converted into: its display's profile,
+        // or scRGB while it is in HDR.
+        let primaries = self.primaries();
         if shown.pasted {
             // A clipboard bitmap carries no profile, so it is passed through
             // like an untagged file — and the passport says exactly that.
-            return Some(crate::color::Passport::new(None, &self.display_profile, &ColorTransform::identity()));
+            return Some(crate::color::Passport::new(None, &primaries, &ColorTransform::identity()));
         }
         let Request::Ready(image) = self.loader.request(&shown.path) else {
             return None;
         };
-        let transform = ColorTransform::for_image(image.profile.as_ref(), &self.display_profile);
+        let transform = ColorTransform::for_image(image.profile.as_ref(), &primaries);
         Some(
-            crate::color::Passport::new(image.profile.as_ref(), &self.display_profile, &transform)
+            crate::color::Passport::new(image.profile.as_ref(), &primaries, &transform)
                 .with_caveat(image.caveat.clone())
                 .with_codes(image.codes),
         )
@@ -3381,7 +3433,7 @@ impl App {
             })
             .collect();
         if !wanted.is_empty() {
-            self.pictures.make(wanted, &self.display_profile);
+            self.pictures.make(wanted, &self.primaries());
         }
 
         let selected = first_tile(self.shown.is_some(), tiles.len());
@@ -4634,8 +4686,7 @@ impl App {
         };
         // A clipboard bitmap says nothing about its colours, so it is passed
         // through untouched — the same rule an untagged file gets (ADR 0005).
-        let transform = ColorTransform::identity();
-        renderer.set_image(&image, &transform);
+        renderer.set_image(&image, None);
 
         let size = (image.width, image.height);
         let view = View::new(size, area, scale_factor);
@@ -4748,7 +4799,7 @@ impl App {
                 self.reading = None;
                 return;
             };
-            let transform = ColorTransform::for_image(image.profile.as_ref(), &self.display_profile);
+            let transform = ColorTransform::for_image(image.profile.as_ref(), &self.primaries());
             (image.image.clone(), transform)
         };
         self.reading = crate::eyedropper::read(&pixels, orientation, &transform, at);
@@ -4767,7 +4818,7 @@ impl App {
         // the picture on screen waits for its own.
         let pixels = pinned.pixels.as_ref()?;
         let at = shown.view.matched(pinned.size).pixel_under(cursor)?;
-        let transform = ColorTransform::for_image(pixels.profile(), &self.display_profile);
+        let transform = ColorTransform::for_image(pixels.profile(), &self.primaries());
         crate::eyedropper::read(pixels.image(), pinned.orientation(), &transform, at)
     }
 
@@ -4887,15 +4938,21 @@ impl App {
         }
     }
 
-    /// Reconfigure the swapchain if the display's dynamic range has changed.
+    /// Follow the display the main window is on: reconfigure the swapchain if
+    /// its dynamic range has changed, and convert for its profile if the
+    /// window is on another display — or, when `asked_again`, if Windows has
+    /// assigned this one another profile since. True when anything changed.
     ///
-    /// Asking costs about 140 microseconds — small next to a decode and far too
-    /// much for a frame that would otherwise be free, which is why it happens
-    /// on the events that can precede a change rather than on every redraw.
-    /// The viewer's idle loop stays asleep either way.
-    fn follow_display(&mut self) -> bool {
-        let changed = self.renderer.as_mut().is_some_and(|renderer| renderer.follow_display(Screen::Main));
-        if changed {
+    /// Asking about HDR costs about 140 microseconds — small next to a decode
+    /// and far too much for a frame that would otherwise be free, which is
+    /// why it happens on the events that can precede a change rather than on
+    /// every redraw. The profile is asked only when the window has crossed to
+    /// another display, or has come back to the front. The viewer's idle loop
+    /// stays asleep either way.
+    fn follow_display(&mut self, asked_again: bool) -> bool {
+        let before = self.primaries();
+        let surface = self.renderer.as_mut().is_some_and(|renderer| renderer.follow_display(Screen::Main));
+        if surface {
             // The interface is composited by a pipeline built against the
             // format it writes, and encoded by a rule that depends on the
             // surface. Both have just changed, so both are redone — the same
@@ -4904,7 +4961,75 @@ impl App {
                 renderer.follow_interface(overlay);
             }
         }
-        changed
+        let profile = self.follow_display_profile(asked_again);
+        if !Arc::ptr_eq(&before, &self.primaries()) {
+            self.colours_moved();
+        }
+        surface || profile
+    }
+
+    /// Hand the renderer the profile of the display the main window is on, if
+    /// that may have changed. True when it did.
+    fn follow_display_profile(&mut self, asked_again: bool) -> bool {
+        let Some(window) = self.window.as_ref() else {
+            return false;
+        };
+        let monitor = window.current_monitor();
+        if !asked_again && monitor == self.on_display {
+            return false;
+        }
+        let display = self.displays.of(monitor.as_ref().and_then(MonitorHandle::name).as_deref());
+        self.on_display = monitor;
+        self.renderer.as_mut().is_some_and(|renderer| renderer.set_display(Screen::Main, display))
+    }
+
+    /// What the main screen's light is converted into: its display's profile,
+    /// or scRGB while it is in HDR. The renderer's answer, so what is worked
+    /// out here — the minimap, the eyedropper, the passport, the start
+    /// screen's tiles — is in the colours the screen shows.
+    fn primaries(&self) -> Arc<ColorProfile> {
+        self.renderer
+            .as_ref()
+            .and_then(|renderer| renderer.primaries(Screen::Main))
+            .unwrap_or_else(color::assumed_srgb)
+    }
+
+    /// The main screen is converted into other primaries than a moment ago:
+    /// the window crossed to another display, the display was given another
+    /// profile, or HDR was switched. The picture follows on the next frame by
+    /// itself; what was worked out here in display colours is worked out
+    /// again.
+    fn colours_moved(&mut self) {
+        let primaries = self.primaries();
+        startup::milestone(&format!("display colour: {}", color::name_of(&primaries)));
+
+        // The status line's word for the colour: "matches the display" may
+        // not, on this one.
+        if let Some(shown) = self.shown.as_ref().filter(|shown| !shown.pasted)
+            && let Request::Ready(image) = self.loader.request(&shown.path)
+        {
+            let colour = describe_colour(image.profile.as_ref(), &ColorTransform::for_image(image.profile.as_ref(), &primaries));
+            if let Some(shown) = self.shown.as_mut() {
+                shown.colour = colour;
+            }
+        }
+        // The minimap is painted in display colours, and so is the reading.
+        if let Some(shown) = self.shown.as_mut() {
+            shown.thumbnail = None;
+        }
+        self.map_if_needed();
+        self.take_reading();
+        // And the start screen's tiles: made again, each replacing its old
+        // picture as it arrives rather than leaving a hole in the meantime.
+        self.pictured.clear();
+        if let Some(start) = self.start.as_ref() {
+            let paths: Vec<PathBuf> = start.tiles.iter().map(|tile| tile.path.clone()).collect();
+            if !paths.is_empty() {
+                self.pictures.make(paths, &primaries);
+            }
+            self.start_version += 1;
+        }
+        self.request_redraw();
     }
 
     /// Check on the display when the HDR surface is up and the check is due.
@@ -4928,7 +5053,7 @@ impl App {
         }
 
         self.display_checked_at = Some(now);
-        if self.follow_display() {
+        if self.follow_display(false) {
             self.request_redraw();
         }
     }
@@ -6069,6 +6194,20 @@ fn second_screen_here() -> bool {
     std::env::var_os("NITID_SECOND_SCREEN_HERE").is_some_and(|value| value != "0")
 }
 
+/// A profile file the other display is converted for instead of the one
+/// Windows assigned to it.
+///
+/// Only ever set by `NITID_SECOND_SCREEN_PROFILE=<file>`, beside
+/// `NITID_SECOND_SCREEN_HERE`: one display has one profile, and this is how
+/// its stand-in second screen gets a display of another colour, so that each
+/// screen converting for its own can be seen on a machine with one. Nothing
+/// in normal use sets it.
+fn second_screen_profile() -> Option<PathBuf> {
+    std::env::var_os("NITID_SECOND_SCREEN_PROFILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Where `D` puts the picture, given the displays other than the window's
 /// and the one it is showing on now, if any.
 ///
@@ -6337,8 +6476,16 @@ impl ApplicationHandler<Event> for App {
 
         startup::milestone("window created");
 
+        // The profile of the display the window opened on — not the primary
+        // display's, which is another screen whenever the window was last
+        // closed on the other one.
+        let monitor = window.current_monitor();
+        let display = self.displays.of(monitor.as_ref().and_then(MonitorHandle::name).as_deref());
+        self.on_display = monitor;
+        startup::milestone(&format!("display profile: {}", color::name_of(&display)));
+
         let size = window.inner_size();
-        let mut renderer = match Renderer::new(window.clone(), (size.width, size.height)) {
+        let mut renderer = match Renderer::new(window.clone(), (size.width, size.height), display) {
             Ok(renderer) => renderer,
             Err(error) => {
                 self.failure = Some(error);
@@ -6432,17 +6579,20 @@ impl ApplicationHandler<Event> for App {
                 if let (Some(overlay), Some(renderer)) = (self.overlay.as_mut(), self.renderer.as_ref()) {
                     overlay.resize(renderer.size(Screen::Main).unwrap_or((1, 1)));
                 }
-                self.follow_display();
+                self.follow_display(false);
                 self.request_redraw();
             }
 
             // Turning HDR on in Windows re-sets the display mode, and dragging
             // the window to another monitor lands it on a display with its own
-            // answer. Neither arrives as an event of its own, but both move the
-            // window; coming back to the viewer after changing the setting is
-            // the third way it is noticed. See `Renderer::follow_display`.
+            // answers — HDR and profile both. Neither arrives as an event of
+            // its own, but both move the window; coming back to the viewer
+            // after changing a setting is the third way it is noticed, and the
+            // one that asks the profile again of the display it is already
+            // on. See `Renderer::follow_display` and ADR 0051.
             WindowEvent::Moved(_) | WindowEvent::Focused(true) => {
-                if self.follow_display() {
+                let asked_again = matches!(event, WindowEvent::Focused(true));
+                if self.follow_display(asked_again) {
                     self.request_redraw();
                 }
                 self.check_presentation_display();

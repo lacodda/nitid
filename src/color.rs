@@ -10,6 +10,10 @@
 //! decoded pixels stay as the file stored them, so a later change of display
 //! profile costs a redraw rather than a re-decode.
 
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::SystemTime;
+
 use moxcms::{ColorProfile, ProfileText, ToneReprCurve};
 
 use crate::format::Format;
@@ -191,6 +195,12 @@ fn code(text: &str) -> String {
 /// and a line break would end the row.
 fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// What a profile calls itself, or that it calls itself nothing — for a line
+/// in the startup report, where a missing name is still an answer.
+pub fn name_of(profile: &ColorProfile) -> String {
+    profile_name(profile).unwrap_or_else(|| "an unnamed profile".to_string())
 }
 
 /// What a profile calls itself.
@@ -522,34 +532,8 @@ impl ColorTransform {
 
     /// Build the transform from an image profile to a display profile.
     pub fn new(source: &ColorProfile, display: &ColorProfile) -> Self {
-        // PQ stores absolute light: its decoded curve reaches 1.0 at ten
-        // thousand nits, so HDR reference white — 203 nits, BT.2408 — comes
-        // out at two percent and the whole picture would be nearly black on
-        // any surface. Scaling reference white onto 1.0 puts it on SDR white,
-        // which is where both surfaces expect it: a standard-range display
-        // clips the highlights above it, an HDR one drives them into its
-        // headroom. The scale rides in the matrix, so the shader needs no
-        // extra step. See `docs/adr/0014-pq-reference-white-lands-on-sdr-white.md`.
-        let brighten = pq_scale(source);
-        let matrix = source.transform_matrix(display);
-        let matrix = [
-            [
-                matrix.v[0][0] as f32 * brighten,
-                matrix.v[0][1] as f32 * brighten,
-                matrix.v[0][2] as f32 * brighten,
-            ],
-            [
-                matrix.v[1][0] as f32 * brighten,
-                matrix.v[1][1] as f32 * brighten,
-                matrix.v[1][2] as f32 * brighten,
-            ],
-            [
-                matrix.v[2][0] as f32 * brighten,
-                matrix.v[2][1] as f32 * brighten,
-                matrix.v[2][2] as f32 * brighten,
-            ],
-        ];
-
+        // PQ's reference white is folded into the matrix; see `matrix_between`.
+        let matrix = matrix_between(source, display);
         let decode = sample_curves(source);
         // Compared with a tolerance, not for equality: a profile's sRGB curve
         // arrives as a sampled table or as parametric coefficients, and either
@@ -560,6 +544,71 @@ impl ColorTransform {
 
         Self { matrix, decode, is_identity }
     }
+}
+
+/// What a picture brings to its own conversion, whatever screen shows it.
+///
+/// A conversion has two halves. The tone curves that turn the stored numbers
+/// into light belong to the picture alone; the matrix that moves that light
+/// into a display's primaries belongs to the pair. A picture on two displays
+/// has one of these and a matrix for each, which is how a television and the
+/// laptop beside it each get their own conversion from one upload. See
+/// `docs/adr/0051-colour-is-converted-for-the-display-each-screen-is-on.md`.
+#[derive(Clone, Debug)]
+pub struct Source {
+    /// What the file says its numbers mean. `None` for an untagged file,
+    /// which is passed through on every display (ADR 0005).
+    profile: Option<ColorProfile>,
+    /// The tone curves sampled to linear light, one row per channel.
+    pub decode: Vec<f32>,
+    /// Whether those curves are the sRGB curve, which an `*Srgb` texture
+    /// applies in hardware for nothing — before filtering, where it belongs.
+    pub srgb_curve: bool,
+}
+
+impl Source {
+    /// The half of a conversion that `profile` decides by itself.
+    pub fn of(profile: Option<&ColorProfile>) -> Self {
+        let decode = profile.map_or_else(srgb_to_linear_curve, sample_curves);
+        let srgb_curve = is_near_srgb_curve(&decode);
+        Self {
+            profile: profile.cloned(),
+            decode,
+            srgb_curve,
+        }
+    }
+
+    /// The matrix from this picture's linear light to `display`'s.
+    ///
+    /// The identity for an untagged picture, on any display: it states
+    /// nothing, so nothing is assumed (ADR 0005). A matrix within a hair of
+    /// the identity is the identity — the same tolerance that decides a
+    /// conversion is not needed — so an sRGB file on an sRGB display goes to
+    /// the screen as the file stored it rather than moved by a rounding.
+    pub fn matrix_into(&self, display: &ColorProfile) -> [[f32; 3]; 3] {
+        let Some(profile) = &self.profile else {
+            return IDENTITY;
+        };
+        let matrix = matrix_between(profile, display);
+        if is_near_identity(&matrix) { IDENTITY } else { matrix }
+    }
+}
+
+const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// Linear light in `source`'s primaries to linear light in `display`'s.
+///
+/// PQ stores absolute light: its decoded curve reaches 1.0 at ten thousand
+/// nits, so HDR reference white — 203 nits, BT.2408 — comes out at two percent
+/// and the whole picture would be nearly black on any surface. Scaling
+/// reference white onto 1.0 puts it on SDR white, which is where both
+/// surfaces expect it: a standard-range display clips the highlights above
+/// it, an HDR one drives them into its headroom. The scale rides in the
+/// matrix, so the shader needs no extra step. See
+/// `docs/adr/0014-pq-reference-white-lands-on-sdr-white.md`.
+fn matrix_between(source: &ColorProfile, display: &ColorProfile) -> [[f32; 3]; 3] {
+    let brighten = pq_scale(source);
+    source.transform_matrix(display).v.map(|row| row.map(|value| value as f32 * brighten))
 }
 
 /// How much a profile's linear light must be scaled so its reference white
@@ -576,28 +625,126 @@ fn pq_scale(profile: &ColorProfile) -> f32 {
     }
 }
 
-/// The profile Windows has assigned to the display.
-///
-/// Falls back to sRGB, which is what an unprofiled monitor is closest to and
-/// what every other viewer assumes anyway.
-pub fn display_profile() -> ColorProfile {
-    #[cfg(windows)]
-    if let Some(profile) = windows_display_profile() {
-        return profile;
-    }
-    ColorProfile::new_srgb()
+/// A profile with sRGB's primaries and curve, named for the passport.
+fn srgb_named(name: &str) -> ColorProfile {
+    let mut profile = ColorProfile::new_srgb();
+    profile.description = Some(ProfileText::PlainString(name.to_string()));
+    profile
 }
 
-/// Read the ICC profile Windows associates with the primary display.
-#[cfg(windows)]
-fn windows_display_profile() -> Option<ColorProfile> {
-    use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC};
-    use windows::Win32::UI::ColorSystem::GetICMProfileW;
-    use windows::core::{PWSTR, w};
+/// What a display is taken to be when Windows names no profile for it, or
+/// names one that will not parse: sRGB, which an unprofiled monitor is closest
+/// to and every other viewer assumes.
+///
+/// One value for the whole process, so "no profile" is the same display
+/// colour on every screen and every frame — the renderer tells display
+/// colours apart by which `Arc` it holds.
+static ASSUMED_SRGB: LazyLock<Arc<ColorProfile>> = LazyLock::new(|| Arc::new(srgb_named("sRGB (no display profile)")));
 
-    // SAFETY: `CreateDCW` on the DISPLAY driver returns a device context for
-    // the primary display, or null. Every path below releases it.
-    let context = unsafe { CreateDCW(w!("DISPLAY"), None, None, None) };
+/// What the light on an HDR surface is: scRGB, linear light in BT.709
+/// primaries, which the compositor itself carries onto the panel.
+static SCRGB: LazyLock<Arc<ColorProfile>> = LazyLock::new(|| Arc::new(srgb_named("scRGB (HDR)")));
+
+/// The display colour used when nothing is known about the display.
+pub fn assumed_srgb() -> Arc<ColorProfile> {
+    Arc::clone(&ASSUMED_SRGB)
+}
+
+/// The primaries a screen's light is converted into.
+///
+/// On a standard-range surface the pixels go to the panel as they are, so
+/// they must already be in the panel's own primaries: the profile Windows
+/// assigned to that display. On an HDR surface they are scRGB, whose
+/// primaries are BT.709 by definition, and the compositor moves them onto the
+/// panel itself — converting into the panel's profile there as well would
+/// convert twice. See ADR 0013 for the surface, ADR 0051 for this.
+pub fn primaries_for(display: &Arc<ColorProfile>, hdr: bool) -> Arc<ColorProfile> {
+    if hdr { Arc::clone(&SCRGB) } else { Arc::clone(display) }
+}
+
+/// The display profiles the viewer has met, each file parsed once.
+///
+/// Asked whenever a window may have changed display. Which file a display
+/// uses is one GDI question; parsing the file is the cost, and it is paid once
+/// per file — unless the file is written again, as recalibrating does. Handing
+/// out the same `Arc` for the same file is also what lets the renderer see
+/// that a screen's colour has not changed without comparing two profiles.
+#[derive(Default)]
+pub struct Displays {
+    read: Vec<ReadProfile>,
+}
+
+struct ReadProfile {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    profile: Arc<ColorProfile>,
+}
+
+impl Displays {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The profile Windows has assigned to the display named `device` — the
+    /// `\\.\DISPLAY1` that `MonitorHandle::name` gives — or sRGB when it has
+    /// none, or when there is no telling which display that is.
+    pub fn of(&mut self, device: Option<&str>) -> Arc<ColorProfile> {
+        device
+            .and_then(display_profile_path)
+            .and_then(|path| self.read(&path))
+            .unwrap_or_else(assumed_srgb)
+    }
+
+    /// The profile in the file at `path`, read again only once the file has
+    /// changed. `None` for a file that is not there or not a profile.
+    pub fn read(&mut self, path: &Path) -> Option<Arc<ColorProfile>> {
+        let modified = std::fs::metadata(path).ok()?.modified().ok();
+        if let Some(known) = self.read.iter().find(|known| known.path == path && known.modified == modified) {
+            return Some(Arc::clone(&known.profile));
+        }
+        let profile = Arc::new(ColorProfile::new_from_slice(&std::fs::read(path).ok()?).ok()?);
+        self.read.retain(|known| known.path != path);
+        self.read.push(ReadProfile {
+            path: path.to_path_buf(),
+            modified,
+            profile: Arc::clone(&profile),
+        });
+        Some(profile)
+    }
+}
+
+/// Where the profile Windows has assigned to one display lives, asked by the
+/// display's device name.
+///
+/// A device context made for that display rather than for the `DISPLAY`
+/// driver, which is the primary display whatever window asks: up to v0.46
+/// every screen was converted for the primary display's profile, a laptop
+/// panel and the television beside it alike.
+#[cfg(windows)]
+pub fn display_profile_path(device: &str) -> Option<PathBuf> {
+    use windows::Win32::Graphics::Gdi::CreateDCW;
+    use windows::core::HSTRING;
+
+    let device = HSTRING::from(device);
+    // SAFETY: `CreateDCW` with a display's device name returns a device
+    // context for that display, or null; `profile_path_of` releases it.
+    let context = unsafe { CreateDCW(&device, None, None, None) };
+    profile_path_of(context)
+}
+
+#[cfg(not(windows))]
+pub fn display_profile_path(_device: &str) -> Option<PathBuf> {
+    None
+}
+
+/// The path of the profile a device context is colour-managed with, and the
+/// context released.
+#[cfg(windows)]
+fn profile_path_of(context: windows::Win32::Graphics::Gdi::HDC) -> Option<PathBuf> {
+    use windows::Win32::Graphics::Gdi::DeleteDC;
+    use windows::Win32::UI::ColorSystem::GetICMProfileW;
+    use windows::core::PWSTR;
+
     if context.is_invalid() {
         return None;
     }
@@ -605,20 +752,20 @@ fn windows_display_profile() -> Option<ColorProfile> {
     let mut length = 0u32;
     // The first call reports the length the path needs, and is expected to
     // fail with that length written out.
+    // SAFETY: a live context, and no buffer to write into.
     let _ = unsafe { GetICMProfileW(context, &mut length, None) };
 
     let mut buffer = vec![0u16; length.max(1) as usize];
+    // SAFETY: the buffer holds the `length` units the first call asked for.
     let read = unsafe { GetICMProfileW(context, &mut length, Some(PWSTR(buffer.as_mut_ptr()))) };
+    // SAFETY: the context was made by `CreateDCW` and is not used after this.
     let _ = unsafe { DeleteDC(context) };
     if !read.as_bool() {
         return None;
     }
 
     let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
-    let path = String::from_utf16(&buffer[..end]).ok()?;
-
-    let bytes = std::fs::read(path).ok()?;
-    ColorProfile::new_from_slice(&bytes).ok()
+    Some(PathBuf::from(String::from_utf16(&buffer[..end]).ok()?))
 }
 
 /// Read the ICC profile a file carries, if it carries one.
@@ -860,7 +1007,7 @@ fn srgb_to_linear_curve() -> Vec<f32> {
 ///
 /// Half a level of an 8-bit channel is 1/512; the tolerance is a shade under
 /// that, so a curve that would round to the same stored value counts as sRGB.
-fn is_near_srgb_curve(decode: &[f32]) -> bool {
+pub(crate) fn is_near_srgb_curve(decode: &[f32]) -> bool {
     let reference = srgb_to_linear_curve();
     decode.len() == reference.len() && decode.iter().zip(&reference).all(|(actual, expected)| (actual - expected).abs() < 0.002)
 }
@@ -1397,5 +1544,155 @@ mod tests {
             *curve = Some(ToneReprCurve::Lut(table.clone()));
         }
         assert_eq!(describe(&odd).transfer.as_deref(), Some("a table of 16 points"));
+    }
+
+    fn close(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> bool {
+        a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-4)
+    }
+
+    /// An untagged picture says nothing, so it is passed through on every
+    /// display there is, wide or not (ADR 0005).
+    #[test]
+    fn an_untagged_picture_is_passed_through_on_every_display() {
+        let source = Source::of(None);
+        assert!(source.srgb_curve, "an untagged picture is decoded as sRGB");
+        for display in [ColorProfile::new_srgb(), ColorProfile::new_display_p3(), ColorProfile::new_bt2020()] {
+            assert_eq!(source.matrix_into(&display), IDENTITY);
+        }
+    }
+
+    /// One picture, two displays, two matrices: the half a display decides is
+    /// asked of each display, and it is the matrix a whole transform has.
+    #[test]
+    fn a_picture_has_a_matrix_for_each_display() {
+        let p3 = ColorProfile::new_display_p3();
+        let srgb = ColorProfile::new_srgb();
+        let source = Source::of(Some(&p3));
+
+        let onto_srgb = source.matrix_into(&srgb);
+        assert!(
+            close(&onto_srgb, &ColorTransform::new(&p3, &srgb).matrix),
+            "the split disagrees with the whole transform"
+        );
+        assert_ne!(onto_srgb, IDENTITY, "Display P3 on an sRGB display is a conversion");
+        assert_eq!(source.matrix_into(&p3), IDENTITY, "Display P3 on a Display P3 display is not");
+    }
+
+    /// The curve half decides the texture: a picture on the sRGB curve is
+    /// linearised by the hardware whatever its primaries, and one on another
+    /// curve goes through the shader's.
+    #[test]
+    fn the_curve_half_is_the_pictures_own() {
+        assert!(Source::of(Some(&ColorProfile::new_display_p3())).srgb_curve, "Display P3 uses the sRGB curve");
+        assert!(!Source::of(Some(&ColorProfile::new_adobe_rgb())).srgb_curve, "Adobe RGB uses a gamma of 2.2");
+    }
+
+    /// A matrix a rounding away from the identity is the identity, so an sRGB
+    /// file on an sRGB display reaches the screen as the file stored it.
+    #[test]
+    fn a_matrix_within_a_hair_of_the_identity_is_the_identity() {
+        let mut nearly = ColorProfile::new_srgb();
+        // The colorants are what a profile from a file states; the built-in
+        // one's code points would be read in their place.
+        nearly.cicp = None;
+        nearly.red_colorant.x += 0.0005;
+        let srgb = ColorProfile::new_srgb();
+        assert_ne!(matrix_between(&nearly, &srgb), IDENTITY, "the profile was not moved at all");
+        assert_eq!(Source::of(Some(&nearly)).matrix_into(&srgb), IDENTITY);
+    }
+
+    /// An HDR surface takes scRGB, so the panel's own profile is not what a
+    /// picture is converted into there: the compositor does that last step,
+    /// and doing it here too would convert twice.
+    #[test]
+    fn an_hdr_screen_is_converted_into_scrgb_not_the_panels_profile() {
+        let p3 = ColorProfile::new_display_p3();
+        let panel = Arc::new(p3.clone());
+
+        let sdr = primaries_for(&panel, false);
+        assert!(Arc::ptr_eq(&sdr, &panel), "a standard-range screen is converted into its panel's profile");
+
+        let hdr = primaries_for(&panel, true);
+        assert!(
+            close(
+                &Source::of(Some(&p3)).matrix_into(&hdr),
+                &ColorTransform::new(&p3, &ColorProfile::new_srgb()).matrix
+            ),
+            "a Display P3 picture on an HDR screen was not converted into BT.709 primaries"
+        );
+        assert!(
+            Arc::ptr_eq(&hdr, &primaries_for(&assumed_srgb(), true)),
+            "scRGB is one value, whatever the panel"
+        );
+        assert_eq!(profile_name(&hdr).as_deref(), Some("scRGB (HDR)"));
+    }
+
+    /// A display profile is parsed once per file, and the same file hands
+    /// out the same profile — until it is written again, as recalibrating a
+    /// display does.
+    #[test]
+    fn a_display_profile_is_read_once_per_file() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("panel.icm");
+        std::fs::write(&path, ColorProfile::new_display_p3().encode().expect("encoding a profile")).expect("writing a profile");
+
+        let mut displays = Displays::new();
+        let first = displays.read(&path).expect("a profile on disk");
+        let again = displays.read(&path).expect("the same profile");
+        assert!(Arc::ptr_eq(&first, &again), "one file was parsed twice");
+        assert_eq!(Source::of(Some(&first)).matrix_into(&ColorProfile::new_display_p3()), IDENTITY);
+
+        std::fs::write(&path, ColorProfile::new_srgb().encode().expect("encoding a profile")).expect("writing a profile");
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(later))
+            .expect("moving the file's time");
+        let recalibrated = displays.read(&path).expect("the profile written again");
+        assert!(!Arc::ptr_eq(&first, &recalibrated), "a profile written again was not read again");
+        assert_eq!(Source::of(Some(&recalibrated)).matrix_into(&ColorProfile::new_srgb()), IDENTITY);
+
+        assert!(displays.read(&folder.path().join("none.icm")).is_none());
+    }
+
+    /// No display, or one Windows cannot name a profile for, is sRGB — the
+    /// one value, so two such screens are the same colour.
+    #[test]
+    fn a_display_with_no_profile_is_taken_as_srgb() {
+        let mut displays = Displays::new();
+        assert!(Arc::ptr_eq(&displays.of(None), &assumed_srgb()));
+        assert!(Arc::ptr_eq(&displays.of(Some(r"\\.\NO-SUCH-DISPLAY")), &assumed_srgb()));
+    }
+
+    /// The display a window is on is asked by its name, and for the primary
+    /// display that has to be the answer the `DISPLAY` driver gave up to
+    /// v0.46 — the one machine-wide question this replaced.
+    #[cfg(windows)]
+    #[test]
+    fn the_primary_display_is_read_by_its_name_as_by_the_driver() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{CreateDCW, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint};
+        use windows::core::w;
+
+        // SAFETY: plain queries; the struct is sized for the extended form.
+        let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !unsafe { GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool() {
+            eprintln!("skipping: this session has no display");
+            return;
+        }
+        let end = info.szDevice.iter().position(|unit| *unit == 0).unwrap_or(info.szDevice.len());
+        let device = String::from_utf16_lossy(&info.szDevice[..end]);
+
+        // SAFETY: as in `display_profile_path`; `profile_path_of` releases it.
+        let by_driver = profile_path_of(unsafe { CreateDCW(w!("DISPLAY"), None, None, None) });
+        let by_name = display_profile_path(&device);
+        if by_driver.is_none() && by_name.is_none() {
+            eprintln!("skipping: Windows names no profile for {device} here");
+            return;
+        }
+        assert_eq!(by_name, by_driver, "{device} was read as another display's profile");
     }
 }

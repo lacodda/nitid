@@ -13,6 +13,13 @@ converts between them **in the shader** — the decoded pixels stay as the file
 stored them, the conversion costs nothing per frame, and changing your display
 profile costs a redraw rather than a reload.
 
+The display asked about is the one the window is on. Drag the window to another
+monitor and the picture is converted for that monitor's profile; put it on a
+second display with `D` and each screen is converted for its own — see
+[A slideshow, and another display](/nitid/guides/showing-pictures/). A screen
+in HDR is the exception: it is converted into scRGB, and Windows carries that
+onto the panel.
+
 - A wide-gamut file (Display P3, Adobe RGB) is brought into what the display
   can actually show, rather than clipped.
 - A file with **no** profile is shown exactly as it is, the way Windows, the
@@ -23,5 +30,6 @@ profile costs a redraw rather than a reload.
 - Arbitrary tone curves are handled by sampling them, so a scanner or camera
   profile costs the same as a simple gamma.
 
-When the image and the display already agree, no conversion happens at all and
-the hardware does the sRGB decoding for free.
+An eight-bit picture on the sRGB curve — most of them, Display P3 photographs
+included — is decoded by the hardware for free, and when the image and the
+display already agree, the conversion leaves every value exactly as it was.

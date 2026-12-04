@@ -4,7 +4,9 @@ Date: 2026-10-05
 
 ## Status
 
-Accepted.
+Accepted. Its colour consequence — one profile, the primary display's, for
+both screens — is replaced by
+[0051](0051-colour-is-converted-for-the-display-each-screen-is-on.md).
 
 ## Context
 

@@ -62,7 +62,9 @@ still there as a setting, for anyone who wants the panel small.
 **The colour passport**, with `K` or by clicking the colour in the status line:
 what the file says its numbers mean, what the display says it can show, and
 what is being done between them — including anything the viewer could not
-honour. A HEIC that states its colour as code points rather than a profile is
+honour. The display is the one the window is on now, by the name of the
+profile Windows assigned to it; on a screen in HDR it is scRGB, which Windows
+carries onto the panel itself. A HEIC that states its colour as code points rather than a profile is
 named by them — `1/13/6: BT.709 primaries, sRGB curve` — not called silent.
 The decoder turns any such file into sRGB before a pixel reaches the viewer;
 one that describes itself with wide primaries or an HDR transfer is therefore
@@ -83,12 +85,12 @@ person helping has every fact they would have asked for next:
 ```markdown
 **Colour passport: `IMG_0412.HEIC`**
 
-Display P3 converted to the display's own profile.
+Display P3 converted to scRGB (HDR).
 
 | | |
 | --- | --- |
 | This file | Display P3 |
-| This display | the display's own profile, by its name |
+| This display | scRGB (HDR) |
 | Between them | converted, moving a primary by up to 23% |
 | The picture | HEIC, 16-bit, 4032×3024 |
 | The screen | high dynamic range (scRGB) |

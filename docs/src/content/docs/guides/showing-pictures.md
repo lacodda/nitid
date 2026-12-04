@@ -70,8 +70,12 @@ blink blinks there too.
 
 **It follows its own display.** A television in HDR shows an HDR photograph in
 HDR even when the laptop's screen is standard range, and the other way round.
-It draws only when what it shows changes — the toolbar coming down at the
-laptop or a message fading there costs the television nothing.
+Its colour is converted for its own profile, the one Windows has assigned to
+that display, while the laptop's stays converted for the laptop's: a picture in
+Display P3 is the same colour on a wide-gamut panel and on a television that
+cannot reach it, each as close as that display can come. It draws only when
+what it shows changes — the toolbar coming down at the laptop or a message
+fading there costs the television nothing.
 
 **A slideshow with another display up does not take over the laptop.** The
 show runs on both, and the window at the laptop stays a window: the point of
@@ -82,6 +86,8 @@ taken away rather than moved onto the laptop over what you are doing.
 Clicking the television's picture and pressing a key there does the same as
 at the laptop.
 
-Colour on both displays is converted for the profile of the primary display,
-the one Windows reports for the desktop. On a television that is usually what
-you want; converting for each display's own profile is planned.
+The main window does the same on its own: drag it to another monitor and the
+picture is converted for that monitor's profile from the next frame. A profile
+changed in Windows while nitid is open is picked up when you come back to the
+window. A screen in HDR is converted into scRGB rather than into its panel's
+profile, because there Windows itself carries the picture onto the panel.

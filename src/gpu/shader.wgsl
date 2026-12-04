@@ -26,13 +26,14 @@ struct Placement {
 // The stored pixels are decoded to linear light through the source profile's
 // tone curves, moved between primaries by a 3x3 matrix, and re-encoded for the
 // surface. Doing it here rather than at decode time costs nothing per frame
-// and leaves the decoded pixels as the file stored them.
+// and leaves the decoded pixels as the file stored them. The curves are the
+// picture's own; the matrix is for the screen being drawn, rewritten when the
+// next frame is for a screen on another display (ADR 0051).
 struct Colour {
-    // Linear source RGB to linear display RGB. mat3x3 columns are 16-byte
-    // aligned in WGSL, which the Rust side pads to match.
+    // Linear source RGB to linear RGB in the screen's primaries. mat3x3
+    // columns are 16-byte aligned in WGSL, which the Rust side pads to match.
+    // The identity when the two agree, which changes nothing, exactly.
     matrix: mat3x3<f32>,
-    // 0 when the image and the display agree and the conversion is skipped.
-    convert: u32,
     // Whether the surface expects sRGB-encoded values written by this shader.
     encode_srgb: u32,
     // Whether the surface carries extended-range linear light, where a value
@@ -44,15 +45,17 @@ struct Colour {
     // Whether to mark the pixels the file itself clipped.
     zebra: u32,
     // Whether the texture hands this shader linear light rather than the
-    // file's stored values. True for the `*Srgb` texture an untouched 8-bit
-    // image is uploaded into, where the hardware linearises on sampling — the
-    // zebra has to undo that to see what the file actually stored.
+    // file's stored values. True for the `*Srgb` texture an 8-bit picture on
+    // the sRGB curve is uploaded into, where the hardware linearises on
+    // sampling: the curves are then skipped, and the zebra undoes it to see
+    // what the file actually stored.
     sampled_is_linear: u32,
-    // Where the zebra draws its two lines, as fractions of full scale. They
-    // fill what used to be padding: WGSL aligns the struct's size to 16 bytes
-    // and Rust's `repr(C)` does not, so these reach the 80 both agree on.
+    // Where the zebra draws its two lines, as fractions of full scale.
     clip_high: f32,
     clip_low: f32,
+    // WGSL rounds the struct to its 16-byte alignment by itself; stated so
+    // the layout reads the same here as on the Rust side.
+    padding: u32,
 }
 
 @group(0) @binding(0) var image_texture: texture_2d<f32>;
@@ -190,24 +193,23 @@ fn clipping_of(stored: vec3<f32>) -> f32 {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sampled = textureSample(image_texture, image_sampler, in.uv);
 
-    // Everything below works in linear light, which is what the texture
-    // sampler already hands over: an `*Srgb` texture is linearised by the
-    // hardware, and a plain one goes through the profile's own curves.
+    // Everything below works in linear light: an `*Srgb` texture is
+    // linearised by the hardware, and a plain one goes through the profile's
+    // own curves here.
     var rgb = sampled.rgb;
-    if colour.convert != 0u {
-        // Stored values to linear light, through the image's own curves.
-        let linear = vec3<f32>(
+    if colour.sampled_is_linear == 0u {
+        rgb = vec3<f32>(
             to_linear(rgb.r, 0),
             to_linear(rgb.g, 1),
             to_linear(rgb.b, 2),
         );
-        // Between primaries. On a standard-range surface a colour outside the
-        // display's gamut lands outside 0..1 and is clipped below, which is
-        // the simplest sensible rendering intent for a viewer; on an
-        // extended-range surface it survives, because that surface can carry
-        // it.
-        rgb = colour.matrix * linear;
     }
+    // Between primaries, into the screen's. On a standard-range surface a
+    // colour outside the display's gamut lands outside 0..1 and is clipped
+    // below, which is the simplest sensible rendering intent for a viewer; on
+    // an extended-range surface it survives, because that surface can carry
+    // it.
+    rgb = colour.matrix * rgb;
 
     // The zebra, over the converted colour but before any encoding: it is
     // stated as light, like everything else here, so it means the same thing
