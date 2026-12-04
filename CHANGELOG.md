@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.47.0] - 2026-12-04
+
+### Bug Fixes
+- Hand the shader the matrix by columns
+
+### Features
+- Convert for the display each screen is on
+
+### Testing
+- Read the shader's matrix line as it now stands
+
 ## [0.46.0] - 2026-11-30
 
 ### Bug Fixes
