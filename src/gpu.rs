@@ -266,8 +266,8 @@ impl Default for Thresholds {
 
 /// Colour conversion state, laid out to match `Colour` in `shader.wgsl`.
 ///
-/// WGSL aligns each column of a `mat3x3<f32>` to 16 bytes, so the matrix is
-/// stored as three padded rows rather than nine tight floats.
+/// WGSL stores a `mat3x3<f32>` as three columns, each aligned to 16 bytes, so
+/// the matrix is stored as three padded columns rather than nine tight floats.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct ColourUniform {
@@ -308,9 +308,16 @@ impl ColourUniform {
     /// change nothing. The identity transform carries the sRGB curve for
     /// exactly this.
     fn new(transform: &ColorTransform, output: Output, depth: Depth, backdrop: Backdrop, zebra: bool, thresholds: Thresholds) -> Self {
+        // WGSL stores a matrix by columns, so the rows go in as columns. They
+        // used to go in as they were, the shader multiplied by the transpose,
+        // and a Display P3 photograph on an sRGB display had its white drawn
+        // pink. Only the identity, which is its own transpose, came through —
+        // which is what most screens show most of the time.
         let mut matrix = [[0.0; 4]; 3];
         for (row, values) in transform.matrix.iter().enumerate() {
-            matrix[row][..3].copy_from_slice(values);
+            for (column, value) in values.iter().enumerate() {
+                matrix[column][row] = *value;
+            }
         }
 
         Self {
@@ -3432,6 +3439,30 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    /// White is white in every space: a conversion moves the primaries and
+    /// never the white point between them, so a white picture in another
+    /// space is white on any display.
+    ///
+    /// The shader multiplied by the transpose of the matrix it was given,
+    /// which keeps the identity and nothing else, and white in Display P3
+    /// came out pink on an sRGB display. Both texture paths — the sRGB curve
+    /// and a gamma — go through the same matrix.
+    #[test]
+    fn white_stays_white_through_a_conversion() {
+        let Some(mut pictures) = headless(srgb_surface()) else {
+            eprintln!("skipping: no device here");
+            return;
+        };
+        let display = moxcms::ColorProfile::new_srgb();
+        for space in [moxcms::ColorProfile::new_display_p3(), moxcms::ColorProfile::new_adobe_rgb()] {
+            pictures.set_image(&grey(255, 4), &ColorTransform::for_image(Some(&space), &display));
+            let shown = draw_screen(&mut pictures, srgb_surface(), 4).expect("a frame");
+            for (channel, value) in shown[0][..3].iter().enumerate() {
+                assert!((value - 1.0).abs() < 0.01, "white came out as {:?}: channel {channel} is {value}", shown[0]);
+            }
+        }
     }
 
     fn grey(level: u8, width: u32) -> DecodedImage {
