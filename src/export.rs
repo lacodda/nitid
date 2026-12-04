@@ -1045,7 +1045,7 @@ mod tests {
             "the shader's sRGB encoding changed; the export still writes the old one"
         );
         assert!(
-            shader.contains("rgb = colour.matrix * linear;"),
+            shader.contains("rgb = colour.matrix * rgb;"),
             "the shader no longer converts between primaries by the matrix; the export still does"
         );
     }
