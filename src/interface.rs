@@ -567,10 +567,11 @@ impl Interface {
     pub fn new(chrome: Appearance) -> Self {
         let context = egui::Context::default();
         context.set_fonts(fonts());
-        // The chrome is the line's, in whichever theme the system is in. The
-        // scene behind the photograph is not chrome and does not follow: it
-        // is the renderer's neutral grey in both, see `theme`.
-        crate::theme::apply(&context);
+        // The chrome is the line's, in whichever theme the system is in and
+        // at the contrast it asks for. The scene behind the photograph is not
+        // chrome and does not follow: it is the renderer's neutral grey in
+        // both, see `theme`.
+        crate::theme::apply(&context, crate::theme::Contrast::of_system());
         Self {
             context,
             keys_shown: false,
@@ -614,6 +615,21 @@ impl Interface {
 
     pub fn context(&self) -> &egui::Context {
         &self.context
+    }
+
+    /// Draw the chrome at the contrast the system asks for now, and say
+    /// whether that changed anything on screen.
+    ///
+    /// Asked by the viewer when its window comes back to the front: a
+    /// contrast theme is switched on in Settings, so that is when a change is
+    /// there to be noticed.
+    pub fn follow_contrast(&mut self) -> bool {
+        let asked = crate::theme::Contrast::of_system();
+        if crate::theme::contrast(&self.context) == asked {
+            return false;
+        }
+        crate::theme::apply(&self.context, asked);
+        true
     }
 
     /// Show or hide the key sheet.
@@ -2211,7 +2227,7 @@ fn plot_histogram(ui: &mut egui::Ui, histogram: &Histogram) {
 
     // The plot's own ground, so the curves are read against something rather
     // than against whatever part of the photograph is behind them.
-    painter.rect_filled(rect, crate::theme::dowel::radius::XS, crate::theme::PLOT_GROUND);
+    painter.rect_filled(rect, crate::theme::corner(crate::theme::dowel::radius::XS), crate::theme::PLOT_GROUND);
 
     // One column per bucket, its colour mixed from whichever channels reach
     // that height. Walking the buckets rather than the channels is what makes
@@ -2310,8 +2326,11 @@ fn eyedropper_panel(ui: &mut egui::Ui, status: &Status, units: Units, magnifier:
                             // swatch drawn in the file's numbers would be a
                             // different colour from the pixel beside it.
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                            ui.painter()
-                                .rect_filled(rect, crate::theme::dowel::radius::XS, crate::theme::pixel(reading.display));
+                            ui.painter().rect_filled(
+                                rect,
+                                crate::theme::corner(crate::theme::dowel::radius::XS),
+                                crate::theme::pixel(reading.display),
+                            );
                             ui.label(egui::RichText::new(reading.hex()).strong().monospace());
                         });
                     }
@@ -4237,7 +4256,7 @@ fn recent_tile(
     let size = egui::vec2(TILE_WIDTH, TILE_PADDING + TILE_PICTURE + TILE_TEXT);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let pointed = response.contains_pointer();
-    let corner = egui::CornerRadius::same(crate::theme::dowel::radius::MD);
+    let corner = crate::theme::corner(crate::theme::dowel::radius::MD);
     let painter = ui.painter_at(rect);
 
     painter.rect_filled(rect, corner, palette.raise);
@@ -4245,7 +4264,7 @@ fn recent_tile(
         rect.min + egui::vec2(TILE_PADDING, TILE_PADDING),
         egui::vec2(TILE_WIDTH - 2.0 * TILE_PADDING, TILE_PICTURE),
     );
-    painter.rect_filled(well, egui::CornerRadius::same(crate::theme::dowel::radius::SM), palette.softer);
+    painter.rect_filled(well, crate::theme::corner(crate::theme::dowel::radius::SM), palette.softer);
 
     match &tile.picture {
         Some(picture) if picture.width > 0 && picture.height > 0 => {
@@ -4325,7 +4344,7 @@ fn recent_tile(
         .interact(cross, response.id.with("forget"), egui::Sense::click())
         .on_hover_text("Take this folder off the list  (Del)");
     if pointed || selected || forget.hovered() {
-        painter.rect_filled(cross, egui::CornerRadius::same(crate::theme::dowel::radius::XS), crate::theme::panel(ui));
+        painter.rect_filled(cross, crate::theme::corner(crate::theme::dowel::radius::XS), crate::theme::panel(ui));
         painter.text(
             cross.center(),
             egui::Align2::CENTER_CENTER,

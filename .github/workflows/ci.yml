@@ -96,22 +96,25 @@ jobs:
       - name: Build on the declared MSRV
         run: cargo check --all-targets
 
-  # assets/dowel/ is a copy of a published dowel-ui release, and the build
-  # turns it into the interface's colours. A copy that was edited by hand, or
-  # taken from a local dowel build that never shipped, would still compile —
-  # so fetch the release the palette names and compare both files byte for
-  # byte.
+  # assets/dowel/nitid.rs is dowel's own Rust export of its theme for nitid,
+  # copied from a published dowel-ui release and included by src/theme.rs as
+  # it is. A copy that was edited by hand, or taken from a local dowel build
+  # that never shipped, would still compile — so fetch the release the file
+  # names and compare it byte for byte.
   tokens:
     name: dowel tokens
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Compare assets/dowel with the release it names
+      - name: Compare assets/dowel/nitid.rs with the release it names
         run: |
-          version=$(jq -r '."$extensions"."com.lacodda.dowel".version' assets/dowel/palette.json)
-          echo "assets/dowel names dowel-ui $version"
+          version=$(sed -n 's/^pub const VERSION: &str = "\(.*\)";$/\1/p' assets/dowel/nitid.rs)
+          if [ -z "$version" ]; then
+            echo "assets/dowel/nitid.rs does not say which dowel-ui release it came from" >&2
+            exit 1
+          fi
+          echo "assets/dowel/nitid.rs names dowel-ui $version"
           cd "$RUNNER_TEMP"
           npm pack "dowel-ui@$version" --silent
           tar xzf "dowel-ui-$version.tgz"
-          cmp package/dist/palettes/nitid.json "$GITHUB_WORKSPACE/assets/dowel/palette.json"
-          cmp package/dist/tokens.json "$GITHUB_WORKSPACE/assets/dowel/tokens.json"
+          cmp package/dist/rust/nitid.rs "$GITHUB_WORKSPACE/assets/dowel/nitid.rs"

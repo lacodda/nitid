@@ -2,11 +2,13 @@
 //! are nitid's own for a reason.
 //!
 //! The colours of the chrome — the bars, the panels, the dialogs, the toasts —
-//! are dowel's, resolved for nitid's accent and generated into `dowel` by
-//! `build.rs` from `assets/dowel/`. Nothing in `interface.rs` names a colour by
-//! its numbers: it asks this module, and a test holds it to that. That is what
-//! makes the next dowel release a file copy rather than a hunt through five
-//! thousand lines for the one grey that was typed by hand.
+//! are dowel's, resolved for nitid's accent. dowel publishes them as a Rust
+//! file of its own, `assets/dowel/nitid.rs`, copied from a `dowel-ui` release
+//! byte for byte and included below as it is (ADR 0052). Nothing in
+//! `interface.rs` names a colour by its numbers: it asks this module, and a
+//! test holds it to that. That is what makes the next dowel release a file
+//! copy rather than a hunt through five thousand lines for the one grey that
+//! was typed by hand.
 //!
 //! Two kinds of colour are deliberately *not* tokens, and they live here too so
 //! that the exception has one address:
@@ -27,25 +29,119 @@
 
 use egui::{Color32, CornerRadius, Stroke};
 
-/// The tokens, generated from the dowel release in `assets/dowel/`.
+/// The tokens, as dowel wrote them for nitid.
 ///
 /// The whole vocabulary, not the part in use today: a step nitid does not draw
-/// yet is still dowel's, and trimming the generator to match the interface
-/// would make the next screen a change to the build script.
+/// yet is still dowel's, and a file trimmed to match the interface would stop
+/// being the one dowel published.
+///
+/// The file asks for two things to be defined where it is included: the type
+/// a colour is, and how one is made from four bytes. Here a colour is egui's,
+/// straight, unmultiplied sRGB as dowel's palettes are written.
 #[allow(dead_code)]
 pub mod dowel {
-    include!(concat!(env!("OUT_DIR"), "/dowel.rs"));
+    /// A colour as the palettes hold it.
+    pub type Color = egui::Color32;
+
+    /// A colour from its straight sRGB bytes and alpha.
+    const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+        egui::Color32::from_rgba_unmultiplied_const(r, g, b, a)
+    }
+
+    include!("../assets/dowel/nitid.rs");
 }
 
 pub use dowel::Palette;
 
+/// How much contrast the system asks the chrome for.
+///
+/// dowel resolves every palette twice: as drawn, and for a reader who has
+/// asked Windows for more contrast. Kept in egui's own memory beside the
+/// theme it modifies, so that the palette a widget asks for and the visuals
+/// egui draws it with come from one answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Contrast {
+    /// The palettes as dowel draws them.
+    #[default]
+    Standard,
+    /// A contrast theme is on in Windows: lines, edges and secondary text
+    /// are taken from dowel's `*_CONTRAST_MORE` palettes.
+    More,
+}
+
+impl Contrast {
+    /// What Windows is asking for now.
+    ///
+    /// A contrast theme (Settings, Accessibility, Contrast themes) is the one
+    /// switch Windows has for this: the browsers answer `prefers-contrast:
+    /// more` from the same flag, which is where dowel's palettes are meant to
+    /// apply. Cheap enough to ask whenever the window comes back to the front,
+    /// which is how a change made in Settings is noticed.
+    pub fn of_system() -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Accessibility::HIGHCONTRASTW;
+            use windows::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+            let mut high = HIGHCONTRASTW {
+                cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the structure is the one SPI_GETHIGHCONTRAST fills, its
+            // size is set as the call requires, and it outlives the call.
+            let asked = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETHIGHCONTRAST,
+                    high.cbSize,
+                    Some((&raw mut high).cast()),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+            };
+            // A failed question leaves the chrome as dowel draws it: the
+            // contrast palettes are for a reader who asked, and nobody asked.
+            if asked.is_ok() {
+                return Self::from_flags(high.dwFlags.0);
+            }
+        }
+        Self::Standard
+    }
+
+    /// The answer, from the flags `HIGHCONTRASTW` carries.
+    fn from_flags(flags: u32) -> Self {
+        if flags & HIGH_CONTRAST_ON != 0 { Self::More } else { Self::Standard }
+    }
+
+    /// The dark and the light palette this contrast draws in.
+    pub fn palettes(self) -> (&'static Palette, &'static Palette) {
+        match self {
+            Self::Standard => (&dowel::DARK, &dowel::LIGHT),
+            Self::More => (&dowel::DARK_CONTRAST_MORE, &dowel::LIGHT_CONTRAST_MORE),
+        }
+    }
+}
+
+/// `HCF_HIGHCONTRASTON`: the contrast theme is on, rather than only available.
+/// Spelled out so the answer can be read on any system the tests run on.
+const HIGH_CONTRAST_ON: u32 = 0x1;
+
+/// Where the contrast the visuals were made for is kept in egui's memory.
+fn contrast_id() -> egui::Id {
+    egui::Id::unique("nitid.theme.contrast")
+}
+
+/// The contrast the context's visuals were made for.
+pub fn contrast(context: &egui::Context) -> Contrast {
+    context.data(|data| data.get_temp(contrast_id())).unwrap_or_default()
+}
+
 /// The palette the interface is drawn in right now.
 ///
-/// Read from the visuals rather than passed about: egui already knows which
-/// theme it is in (it follows the system through `egui-winit`), so a second
-/// flag carried beside it could only disagree with it.
+/// Read from the context rather than passed about: egui already knows which
+/// theme it is in (it follows the system through `egui-winit`), and `apply`
+/// left the contrast beside it, so a second flag carried elsewhere could only
+/// disagree with them.
 pub fn palette(ui: &egui::Ui) -> &'static Palette {
-    if ui.visuals().dark_mode { &dowel::DARK } else { &dowel::LIGHT }
+    let (dark, light) = contrast(ui.ctx()).palettes();
+    if ui.visuals().dark_mode { dark } else { light }
 }
 
 /// How opaque the chrome is where it lies over the photograph.
@@ -69,8 +165,14 @@ pub fn panel(ui: &egui::Ui) -> Color32 {
     over_picture(palette(ui).raise)
 }
 
+/// A corner of one of dowel's radius steps, which it gives in fractional
+/// points; egui rounds a corner to whole ones.
+pub const fn corner(radius: f32) -> CornerRadius {
+    CornerRadius::same((radius + 0.5) as u8)
+}
+
 /// The corner of a floating panel: dowel's `lg`, the radius of a card.
-pub const PANEL_RADIUS: CornerRadius = CornerRadius::same(dowel::radius::LG);
+pub const PANEL_RADIUS: CornerRadius = corner(dowel::radius::LG);
 
 /// A colour with its alpha scaled, for something fading in or out.
 pub fn faded(colour: Color32, opacity: f32) -> Color32 {
@@ -130,7 +232,7 @@ pub const LUMA: Color32 = Color32::from_rgba_unmultiplied_const(240, 240, 245, 2
 /// colour and radius a person sees is then set from the tokens.
 pub fn visuals(palette: &Palette, dark: bool) -> egui::Visuals {
     let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    let control = CornerRadius::same(dowel::radius::MD);
+    let control = corner(dowel::radius::MD);
 
     visuals.hyperlink_color = palette.accent;
     visuals.warn_fg_color = palette.warn;
@@ -215,11 +317,14 @@ pub fn text_styles() -> std::collections::BTreeMap<egui::TextStyle, egui::FontId
 /// and measured at.
 pub const BUTTON_PADDING: egui::Vec2 = egui::vec2(4.0, 1.0);
 
-/// Both themes of the palette, handed to egui, which picks between them by the
-/// system's setting and switches when it changes.
-pub fn apply(context: &egui::Context) {
-    context.set_visuals_of(egui::Theme::Dark, visuals(&dowel::DARK, true));
-    context.set_visuals_of(egui::Theme::Light, visuals(&dowel::LIGHT, false));
+/// Both themes of the palette, at the contrast asked for, handed to egui,
+/// which picks between them by the system's setting and switches when it
+/// changes.
+pub fn apply(context: &egui::Context, contrast: Contrast) {
+    let (dark, light) = contrast.palettes();
+    context.set_visuals_of(egui::Theme::Dark, visuals(dark, true));
+    context.set_visuals_of(egui::Theme::Light, visuals(light, false));
+    context.data_mut(|data| data.insert_temp(contrast_id(), contrast));
     for theme in [egui::Theme::Dark, egui::Theme::Light] {
         context.style_mut_of(theme, |style| {
             style.text_styles = text_styles();
@@ -235,18 +340,26 @@ mod tests {
 
     #[test]
     fn the_palette_is_the_one_dowel_resolved_for_nitid() {
-        // The accent, as the brand-line registry gives it: if the generator
-        // had read another product's file, or the dark theme's values had gone
-        // into the light constant, this is the first number that would move.
-        assert_eq!(dowel::DARK.accent, Color32::from_rgb(0x3f, 0xa9, 0xd9));
+        // The file says whose it is and on which accent, and the brand-line
+        // registry gives nitid cyan: another product's file would fail here
+        // before a colour was compared.
+        assert_eq!(dowel::PRODUCT, "nitid");
+        assert_eq!(dowel::ACCENT, "#3FA9D9");
+        // And the colours are resolved on that accent. The soft accent is the
+        // brand colour itself under a low alpha; the solid one is lifted for
+        // legibility on dark, so it is not the number to compare.
+        let [r, g, b, _] = dowel::DARK.accent_soft.to_srgba_unmultiplied();
+        assert_eq!([r, g, b], [0x3f, 0xa9, 0xd9]);
+        // The dark theme's values did not go into the light constant.
         assert_ne!(dowel::LIGHT.accent, dowel::DARK.accent);
         assert_eq!(dowel::LIGHT.raise, Color32::from_rgb(0xff, 0xff, 0xff));
     }
 
     #[test]
     fn a_translucent_token_keeps_its_alpha() {
-        // `soft` is white at a few percent on dark. Made opaque by the
-        // generator, every hovered button would be a white slab.
+        // `soft` is white at a few percent on dark. Made opaque by the `rgba`
+        // this module hands the file, every hovered button would be a white
+        // slab.
         let [_, _, _, alpha] = dowel::DARK.soft.to_srgba_unmultiplied();
         assert!(alpha > 0 && alpha < 32, "soft came through with alpha {alpha}");
     }
@@ -261,12 +374,65 @@ mod tests {
         assert_eq!(dark.selection.stroke.color, dowel::DARK.accent);
     }
 
+    /// The flag that asks is the contrast theme being on. The bits beside it
+    /// say a hotkey is available, which is not the reader asking for anything.
+    #[test]
+    fn a_contrast_theme_is_what_asks_for_more() {
+        assert_eq!(Contrast::from_flags(0), Contrast::Standard);
+        assert_eq!(Contrast::from_flags(HIGH_CONTRAST_ON), Contrast::More);
+        assert_eq!(Contrast::from_flags(HIGH_CONTRAST_ON | 0x4 | 0x40), Contrast::More);
+        assert_eq!(Contrast::from_flags(0x4 | 0x40), Contrast::Standard);
+        #[cfg(windows)]
+        assert_eq!(HIGH_CONTRAST_ON, windows::Win32::UI::Accessibility::HCF_HIGHCONTRASTON.0);
+    }
+
+    /// Both themes take the contrast palettes when more is asked for, and give
+    /// them back when it no longer is.
+    #[test]
+    fn more_contrast_draws_both_themes_in_the_contrast_palettes() {
+        // The lines are where the two palettes differ; were they equal, this
+        // test could not tell which one was applied.
+        assert_ne!(dowel::DARK.line, dowel::DARK_CONTRAST_MORE.line);
+        assert_ne!(dowel::LIGHT.line, dowel::LIGHT_CONTRAST_MORE.line);
+
+        let context = egui::Context::default();
+        let line_of = |theme: egui::Theme| {
+            let mut line = Color32::TRANSPARENT;
+            context.style_mut_of(theme, |style| line = style.visuals.widgets.noninteractive.bg_stroke.color);
+            line
+        };
+        apply(&context, Contrast::More);
+        assert_eq!(contrast(&context), Contrast::More);
+        assert_eq!(line_of(egui::Theme::Dark), dowel::DARK_CONTRAST_MORE.line);
+        assert_eq!(line_of(egui::Theme::Light), dowel::LIGHT_CONTRAST_MORE.line);
+
+        apply(&context, Contrast::Standard);
+        assert_eq!(contrast(&context), Contrast::Standard);
+        assert_eq!(line_of(egui::Theme::Dark), dowel::DARK.line);
+        assert_eq!(line_of(egui::Theme::Light), dowel::LIGHT.line);
+    }
+
+    /// What a widget asks for and what egui draws it with are one answer: a
+    /// separator drawn by hand in the standard grey beside widgets outlined
+    /// in the contrast one would be the drift this rules out.
+    #[test]
+    fn a_widget_is_handed_the_palette_its_visuals_were_made_from() {
+        let context = egui::Context::default();
+        apply(&context, Contrast::More);
+        let mut handed = None;
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| handed = Some(*palette(ui)));
+        output.textures_delta.clear();
+        let dark = context.global_style().visuals.dark_mode;
+        let expected = if dark { dowel::DARK_CONTRAST_MORE } else { dowel::LIGHT_CONTRAST_MORE };
+        assert_eq!(handed, Some(expected));
+    }
+
     /// The padding reaches both themes: a light theme drawn at egui's own
     /// default would lay the toolbar out wider than the dark one.
     #[test]
     fn buttons_keep_the_padding_the_toolbar_was_measured_at() {
         let context = egui::Context::default();
-        apply(&context);
+        apply(&context, Contrast::Standard);
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             context.style_mut_of(theme, |style| assert_eq!(style.spacing.button_padding, BUTTON_PADDING, "{theme:?}"));
         }
@@ -275,7 +441,16 @@ mod tests {
     #[test]
     fn controls_take_the_control_radius() {
         let visuals = visuals(&dowel::DARK, true);
-        assert_eq!(visuals.widgets.inactive.corner_radius, CornerRadius::same(dowel::radius::MD));
-        assert_eq!(dowel::radius::MD, 9, "dowel's control radius moved; look at the toolbar before accepting it");
+        assert_eq!(visuals.widgets.inactive.corner_radius, CornerRadius::same(9));
+        assert_eq!(dowel::radius::MD, 9.0, "dowel's control radius moved; look at the toolbar before accepting it");
+    }
+
+    /// dowel gives a radius in fractional points and egui keeps whole ones:
+    /// the nearest is taken, not the floor.
+    #[test]
+    fn a_fractional_radius_rounds_to_the_nearest_point() {
+        assert_eq!(corner(9.0), CornerRadius::same(9));
+        assert_eq!(corner(4.4), CornerRadius::same(4));
+        assert_eq!(corner(4.6), CornerRadius::same(5));
     }
 }

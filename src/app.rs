@@ -6596,6 +6596,13 @@ impl ApplicationHandler<Event> for App {
                     self.request_redraw();
                 }
                 self.check_presentation_display();
+                // A contrast theme turned on or off in Settings is noticed
+                // the same way: on coming back. Its palettes are the chrome's
+                // own, so the chrome is laid out again to wear them.
+                if asked_again && self.interface.follow_contrast() {
+                    self.wants_frame = true;
+                    self.request_redraw();
+                }
             }
 
             // A key let go while another window is in front sends its release

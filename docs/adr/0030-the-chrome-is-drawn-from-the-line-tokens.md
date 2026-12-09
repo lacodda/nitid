@@ -4,7 +4,9 @@ Date: 2026-09-24
 
 ## Status
 
-Accepted.
+Accepted. The JSON files and their generator in `build.rs` are superseded by
+ADR 0052, which includes dowel's own Rust export instead; the fonts left open
+in the last consequence are settled by ADR 0053.
 
 ## Context
 
