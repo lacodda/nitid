@@ -209,6 +209,20 @@ jobs:
 
           $server = Start-Process python -ArgumentList "-m", "http.server", "8471", "--bind", "127.0.0.1", "--directory", "feed" -PassThru -WindowStyle Hidden
           try {
+            # The server is a process that has only been started: asked at
+            # once, it may not be listening yet, and the update then fails to
+            # connect (0x80072EFD, v0.48.0's first rehearsal) through no fault
+            # of the program. Wait until it answers.
+            $listening = $false
+            for ($i = 0; $i -lt 60 -and -not $listening; $i++) {
+              try {
+                Invoke-WebRequest "http://127.0.0.1:8471/" -UseBasicParsing -TimeoutSec 2 | Out-Null
+                $listening = $true
+              } catch {
+                Start-Sleep -Milliseconds 500
+              }
+            }
+            if (-not $listening) { throw "the feed server never answered on 127.0.0.1:8471" }
             $env:NITID_UPDATE_FEED = "http://127.0.0.1:8471"
             & $exe update
             if ($LASTEXITCODE -ne 0) { throw "$previous could not update itself to $release" }
