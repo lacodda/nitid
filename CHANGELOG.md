@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.48.0] - 2026-12-09
+
+### Bug Fixes
+- Build the contrast reader cleanly off Windows
+
+### Build
+- Move serde off the yanked 1.0.229
+
+### Features
+- Include dowel's own Rust theme and follow contrast themes
+- Set the chrome in the line's typefaces
+
+### Performance
+- Leave a variable face on its own instance when it is dowel's
+
 ## [0.47.0] - 2026-12-04
 
 ### Bug Fixes
