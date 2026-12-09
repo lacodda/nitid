@@ -140,9 +140,23 @@ impl Found {
 
 impl Face {
     /// The face's bytes as egui takes them, at the instance dowel names.
+    ///
+    /// Only an axis whose default is not already that instance is set. egui
+    /// shapes every run of text in a face with coordinates through a
+    /// variation instance built for that run, and Windows' variable faces
+    /// open on the very instances dowel names, so setting them anyway would
+    /// pay for that on every layout and change no pixel.
     fn data(&self, bytes: Vec<u8>) -> FontData {
-        FontData::from_owned(bytes).tweak(FontTweak {
-            coords: VariationCoords::new(self.axes.iter().copied()),
+        let data = FontData::from_owned(bytes);
+        let defaults = data.variation_axes();
+        let moved = self
+            .axes
+            .iter()
+            .copied()
+            .filter(|&(tag, value)| !defaults.iter().any(|axis| axis.tag.to_be_bytes() == *tag && axis.default == value));
+        let coords = VariationCoords::new(moved);
+        data.tweak(FontTweak {
+            coords,
             ..FontTweak::default()
         })
     }
@@ -279,13 +293,41 @@ mod tests {
     }
 
     /// A face is asked for at the instance dowel names: the regular weight,
-    /// and Segoe UI Variable at its Text optical size.
+    /// and Segoe UI Variable at its Text optical size. A face whose defaults
+    /// cannot be read (here: no bytes at all) gets every axis set.
     #[test]
     fn a_variable_face_is_set_at_the_instance_dowel_names() {
         let coords = |face: &Face| face.data(Vec::new()).tweak.coords;
         assert_eq!(coords(&SANS[0]), VariationCoords::new([(b"wght", 400.0), (b"opsz", 10.5)]));
         assert_eq!(coords(&MONO[0]), VariationCoords::new([(b"wght", 400.0)]));
         assert_eq!(coords(&SANS[1]), VariationCoords::default());
+    }
+
+    /// Where Windows has the variable faces, they are drawn at dowel's
+    /// instance whichever way it is reached: by the face's own defaults, or
+    /// by the coordinates set over them. Asked of every variable face this
+    /// machine has; Windows 11 opens both on dowel's instance, so there the
+    /// coordinates are left empty.
+    #[cfg(windows)]
+    #[test]
+    fn windows_variable_faces_are_drawn_at_dowels_instance() {
+        let fonts = folder().expect("WINDIR is set on Windows");
+        for face in SANS.iter().chain(&MONO).filter(|face| !face.axes.is_empty()) {
+            let Ok(bytes) = std::fs::read(fonts.join(face.file)) else {
+                continue;
+            };
+            let data = face.data(bytes);
+            let set = data.tweak.coords.as_ref().to_vec();
+            for &(tag, wanted) in face.axes {
+                let drawn = set.iter().find(|(axis, _)| axis.to_be_bytes() == *tag).map(|&(_, value)| value).or_else(|| {
+                    data.variation_axes()
+                        .iter()
+                        .find(|axis| axis.tag.to_be_bytes() == *tag)
+                        .map(|axis| axis.default)
+                });
+                assert_eq!(drawn, Some(wanted), "{} is drawn at {:?} on {}", face.name, drawn, String::from_utf8_lossy(tag));
+            }
+        }
     }
 
     /// A file that is there but is not a font is passed over, not handed to
