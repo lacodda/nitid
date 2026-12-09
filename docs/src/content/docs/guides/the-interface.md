@@ -36,11 +36,13 @@ into it: they are where you look when a button is not where you expected.
 While the menu is open the toolbar stays down, wherever the pointer goes; a
 click or `Esc` puts it away, and `Esc` then does nothing else.
 
-**It is not on the way to the picture.** Laying the interface out and building
-its place on the GPU costs around forty milliseconds, so the first frame is the
-photograph alone and the chrome arrives on the frame after — measured at 44 to
-86 milliseconds behind it, and held in that order by a test rather than by
-intent. The startup promise is unchanged: first pixels in 407 to 509
+**It is not on the way to the picture.** The first frame is the photograph
+alone; the interface is laid out after it and reaches the screen on a later
+frame. Measured on the installed v0.48.0 with a 12-megapixel JPEG, the layout
+began 7 to 11 milliseconds after the first pixels and the chrome was on screen
+104 to 173 milliseconds after them. The order is held by a test rather than by
+intent, and the numbers are a measurement of one release on one machine, not a
+promise. The startup promise is unchanged: first pixels in 407 to 509
 milliseconds on the same file that took 489 to 528 before the interface
 existed.
 
