@@ -66,6 +66,7 @@ pub enum Contrast {
     Standard,
     /// A contrast theme is on in Windows: lines, edges and secondary text
     /// are taken from dowel's `*_CONTRAST_MORE` palettes.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only Windows has a contrast theme to read"))]
     More,
 }
 
@@ -106,6 +107,7 @@ impl Contrast {
     }
 
     /// The answer, from the flags `HIGHCONTRASTW` carries.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only Windows has a contrast theme to read"))]
     fn from_flags(flags: u32) -> Self {
         if flags & HIGH_CONTRAST_ON != 0 { Self::More } else { Self::Standard }
     }
@@ -121,6 +123,7 @@ impl Contrast {
 
 /// `HCF_HIGHCONTRASTON`: the contrast theme is on, rather than only available.
 /// Spelled out so the answer can be read on any system the tests run on.
+#[cfg_attr(not(windows), allow(dead_code, reason = "only Windows has a contrast theme to read"))]
 const HIGH_CONTRAST_ON: u32 = 0x1;
 
 /// Where the contrast the visuals were made for is kept in egui's memory.
@@ -347,9 +350,13 @@ mod tests {
         assert_eq!(dowel::ACCENT, "#3FA9D9");
         // And the colours are resolved on that accent. The soft accent is the
         // brand colour itself under a low alpha; the solid one is lifted for
-        // legibility on dark, so it is not the number to compare.
-        let [r, g, b, _] = dowel::DARK.accent_soft.to_srgba_unmultiplied();
-        assert_eq!([r, g, b], [0x3f, 0xa9, 0xd9]);
+        // legibility on dark, so it is not the number to compare. egui keeps
+        // colours premultiplied, so at an alpha of 41 the channels come back
+        // a few steps off: near the brand colour, not equal to it.
+        let soft = dowel::DARK.accent_soft.to_srgba_unmultiplied();
+        for (channel, brand) in soft.iter().zip([0x3f_u8, 0xa9, 0xd9]) {
+            assert!(channel.abs_diff(brand) <= 4, "the soft accent is {soft:?}, not the brand cyan under an alpha");
+        }
         // The dark theme's values did not go into the light constant.
         assert_ne!(dowel::LIGHT.accent, dowel::DARK.accent);
         assert_eq!(dowel::LIGHT.raise, Color32::from_rgb(0xff, 0xff, 0xff));
