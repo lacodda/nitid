@@ -83,6 +83,8 @@ mod theme;
 // the part that is registered with Windows is Windows'.
 mod thumbs;
 mod tiles;
+// The line's faces, read from the Windows font folder off the startup path.
+mod typeface;
 // Asking GitHub for a newer release and installing it: the resident's and
 // `nitid update`'s, and through WinHTTP and the shell all Windows' own.
 #[cfg(windows)]

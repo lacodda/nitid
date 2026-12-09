@@ -149,6 +149,21 @@ fn the_interface_arrives_after_the_picture_and_never_before_it() {
         laid_out > pixels,
         "the interface was laid out before the picture reached the screen, so its          cost is on the startup path after all."
     );
+
+    // The line's faces were read beside the startup and were there for the
+    // first layout: a chrome laid out in egui's faces and then again in the
+    // line's would flicker and measure its toolbar twice. Segoe UI is in every
+    // Windows the viewer runs on.
+    let read = stderr
+        .lines()
+        .position(|line| line.contains("typefaces read: "))
+        .expect("the viewer never said which typefaces it read");
+    let named = stderr.lines().nth(read).unwrap_or_default();
+    assert!(named.contains("Segoe UI"), "the viewer read no Segoe UI: {named}");
+    assert!(
+        read < laid_out,
+        "the typefaces arrived after the interface was first laid out, so it was laid out in egui's faces first"
+    );
 }
 
 /// Read a millisecond figure from a reported line.

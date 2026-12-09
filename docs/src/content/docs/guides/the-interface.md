@@ -50,7 +50,18 @@ The chrome follows Windows: a light theme when apps are set to light, a dark
 one otherwise, switching the moment the setting changes. Both are the colours
 of [dowel](https://github.com/lacodda/dowel), the design system the line's
 products share, resolved for nitid's cyan — the same surfaces, lines, text
-greys and control radius as the rest of the line.
+greys and control radius as the rest of the line. With a contrast theme on in
+Windows (Settings → Accessibility → Contrast themes), the chrome takes dowel's
+higher-contrast palettes instead: firmer lines and edges, darker or lighter
+secondary text. The change shows the next time the viewer comes to the front.
+
+The letters are the line's too: Segoe UI Variable Text, or Segoe UI where
+Windows has no variable Segoe UI, and Cascadia Code, or Consolas, for anything
+measured. They are Windows' own fonts, read from its font folder on a thread
+of their own while the window comes up and handed to the interface when it is
+first drawn, so reading them costs the picture nothing. A glyph those fonts do
+not have is drawn by the ones nitid carries. See
+[ADR 0053](https://github.com/lacodda/nitid/blob/main/docs/adr/0053-the-line-typefaces-are-read-from-windows-beside-the-startup.md).
 
 Two things are deliberately not themed. The grey behind the photograph stays
 neutral in both themes, because a tinted backdrop shifts how the picture's own

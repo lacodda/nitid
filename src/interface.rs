@@ -378,6 +378,9 @@ impl Toast {
 /// The interface's own state: what is shown, and what is asked for.
 pub struct Interface {
     context: egui::Context,
+    /// The line's faces, read from Windows while the window comes up and
+    /// handed to egui at the first layout (ADR 0053).
+    typefaces: crate::typeface::Loading,
     keys_shown: bool,
     /// Whether the Info panel is showing.
     info_shown: bool,
@@ -566,7 +569,10 @@ impl Interface {
     /// and a toolbar pinned open waited for the pointer to move (v0.43).
     pub fn new(chrome: Appearance) -> Self {
         let context = egui::Context::default();
-        context.set_fonts(fonts());
+        // egui's own faces until the line's arrive. They are only a stand-in
+        // on paper: nothing is laid out before the first layout collects the
+        // line's, so egui never builds anything from these.
+        context.set_fonts(crate::typeface::bundled());
         // The chrome is the line's, in whichever theme the system is in and
         // at the contrast it asks for. The scene behind the photograph is not
         // chrome and does not follow: it is the renderer's neutral grey in
@@ -574,6 +580,7 @@ impl Interface {
         crate::theme::apply(&context, crate::theme::Contrast::of_system());
         Self {
             context,
+            typefaces: crate::typeface::Loading::start(),
             keys_shown: false,
             info_shown: false,
             histogram_shown: false,
@@ -971,6 +978,13 @@ impl Interface {
     /// screen rectangle. The `Action` is whatever button was pressed this
     /// frame, and it is the interface's whole say in what the viewer does.
     pub fn layout(&mut self, raw: egui::RawInput, status: &Status, config: &mut Config, now: Instant) -> (egui::FullOutput, Option<Action>, bool) {
+        // The line's faces, the first time: the read began when the interface
+        // was made and has had the whole startup to finish, so this is where
+        // it is collected rather than waited for. egui builds its fonts from
+        // them in the pass below, the first it runs.
+        if let Some(fonts) = self.typefaces.take() {
+            self.context.set_fonts(fonts);
+        }
         let menu_was_open = self.menu_open();
         let keys_shown = self.keys_shown;
         let info_shown = self.info_shown;
@@ -4389,29 +4403,6 @@ fn separator(ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("·").weak());
 }
 
-/// The fonts, with the monospace face added to the proportional family as a
-/// last resort.
-///
-/// egui's proportional family is Ubuntu-Light, then two emoji faces, and none
-/// of the three carries an arrow: `→` is in Hack alone, which is the monospace
-/// face. So a message saying "photo.jpg → keepers" drew a box where the arrow
-/// should be, while the same arrow in the key sheet — set in monospace —
-/// looked fine. Reported from a hands-on run, and confirmed by reading the
-/// four bundled fonts: U+2192 is present in `Hack-Regular.ttf` and in none of
-/// the others.
-///
-/// Appended rather than inserted: Ubuntu-Light still draws every letter and
-/// digit, and Hack is only reached for a character the others do not have. The
-/// alternative — picking characters that Ubuntu-Light happens to carry — makes
-/// every future message a question about font coverage.
-fn fonts() -> egui::FontDefinitions {
-    let mut fonts = egui::FontDefinitions::default();
-    if let Some(proportional) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        proportional.push("Hack".to_owned());
-    }
-    fonts
-}
-
 fn monospace(text: impl Into<String>) -> egui::RichText {
     // Monospace for anything measurable, so digits do not jitter as they
     // change — the reference layout's rule.
@@ -4530,13 +4521,14 @@ mod tests {
         }
     }
 
-    /// The proportional family can draw an arrow.
+    /// The proportional family can draw an arrow, with egui's own faces.
     ///
     /// Reported from a hands-on run of v0.27.0: "photo.jpg -> keepers" drew a
     /// box where the arrow should be. egui's proportional family is
     /// Ubuntu-Light and two emoji faces, and U+2192 is in none of them — it is
     /// in Hack, the monospace face, which is why the same arrow in the key
-    /// sheet looked right.
+    /// sheet looked right. Windows' Segoe UI has the arrow, but the bundled
+    /// faces are still what a machine without it draws in.
     ///
     /// The test asks the font definitions rather than the screen: what went
     /// wrong is a list of family members, and that is a fact this can hold.
@@ -4544,7 +4536,7 @@ mod tests {
     /// reachable from the family that draws ordinary text.
     #[test]
     fn the_proportional_family_falls_back_to_the_face_with_the_arrows() {
-        let fonts = fonts();
+        let fonts = crate::typeface::bundled();
         let proportional = fonts.families.get(&egui::FontFamily::Proportional).expect("egui has no proportional family");
 
         assert!(
@@ -4558,6 +4550,35 @@ mod tests {
             Some("Ubuntu-Light"),
             "the interface changed typeface: {proportional:?}",
         );
+    }
+
+    /// The line's faces reach egui at the first layout, not before it.
+    ///
+    /// Not before, because the interface is made before the window and the
+    /// first decode, and a read waited for there is paid by the picture. At
+    /// the first layout, because that is the first pass egui builds fonts in:
+    /// collected any later, the chrome would be laid out in egui's faces and
+    /// laid out again in the line's, and the toolbar measures itself.
+    #[test]
+    fn the_line_faces_arrive_with_the_first_layout() {
+        let status = status();
+        let mut interface = Interface::new(Appearance::default());
+        assert!(interface.typefaces.pending(), "the interface waited for the faces as it was made");
+        settled_at(&mut interface, &status, 1600.0);
+        assert!(!interface.typefaces.pending(), "the first layout did not collect the faces");
+        // On Windows the text is now set in dowel's face. The CI's Linux
+        // runner has no font folder, and draws in egui's faces as before.
+        #[cfg(windows)]
+        {
+            let first = interface
+                .context()
+                .fonts(|fonts| fonts.definitions().families[&egui::FontFamily::Proportional].first().cloned());
+            let sans: Vec<&str> = crate::typeface::SANS.iter().map(|face| face.name).collect();
+            assert!(
+                first.as_deref().is_some_and(|name| sans.contains(&name)),
+                "the interface is set in {first:?}, not in dowel's sans ({sans:?})"
+            );
+        }
     }
 
     /// The arrow is drawn as an arrow, not as the replacement box.
@@ -4575,7 +4596,7 @@ mod tests {
     #[test]
     fn an_arrow_in_ordinary_text_is_not_the_replacement_box() {
         let context = egui::Context::default();
-        context.set_fonts(fonts());
+        context.set_fonts(crate::typeface::bundled());
         // Fonts are built lazily, so a frame has to happen before anything can
         // be measured.
         let mut output = context.run_ui(egui::RawInput::default(), |_| {});
