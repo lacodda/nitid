@@ -1,0 +1,23 @@
+# What a build here needs besides Rust. Every job of the line's standard
+# that builds takes it right after its Rust cache, by a step that runs
+# only while this file is there.
+name: Prepare
+description: What a build needs besides Rust
+runs:
+  using: composite
+  steps:
+    - name: Install Linux build deps (winit/wgpu)
+      if: runner.os == 'Linux'
+      # The runner image carries third-party apt sources (Google Chrome
+      # among them), and `apt-get update` exits non-zero when any one of
+      # them serves a broken index — an outage in something this project
+      # never installs would otherwise stop the build. The update may
+      # report that and carry on; the install must not, so a package that
+      # is genuinely missing still fails the job.
+      run: |
+        sudo apt-get update || echo "apt-get update reported a problem with a repository; carrying on"
+        sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
+    # `rav1d` assembles its own hand-written kernels and does not compile at
+    # all without NASM — not "falls back to a slower path", does not build.
+    - name: Install NASM (rav1d, for AVIF)
+      uses: ilammy/setup-nasm@v1

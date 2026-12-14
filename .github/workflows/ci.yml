@@ -23,25 +23,13 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux build deps (winit/wgpu)
-        if: runner.os == 'Linux'
-        # The runner image carries third-party apt sources (Google Chrome
-        # among them), and `apt-get update` exits non-zero when any one of
-        # them serves a broken index — an outage in something this project
-        # never installs would otherwise stop the build. The update may
-        # report that and carry on; the install must not, so a package that
-        # is genuinely missing still fails the job.
-        run: |
-          sudo apt-get update || echo "apt-get update reported a problem with a repository; carrying on"
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
-      # `rav1d` assembles its own hand-written kernels and does not compile at
-      # all without NASM — not "falls back to a slower path", does not build.
-      - name: Install NASM (rav1d, for AVIF)
-        uses: ilammy/setup-nasm@v1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # What the build needs besides Rust - protoc, NASM - if the repository says.
+      - if: hashFiles('.github/actions/prepare/action.yml') != ''
+        uses: ./.github/actions/prepare
       - name: Format
         run: cargo fmt --check
       # The release build passes --locked, so a version bump that forgets to
@@ -72,20 +60,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux build deps
-        # The runner image carries third-party apt sources (Google Chrome
-        # among them), and `apt-get update` exits non-zero when any one of
-        # them serves a broken index — an outage in something this project
-        # never installs would otherwise stop the build. The update may
-        # report that and carry on; the install must not, so a package that
-        # is genuinely missing still fails the job.
-        run: |
-          sudo apt-get update || echo "apt-get update reported a problem with a repository; carrying on"
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
-      # `rav1d` assembles its own hand-written kernels and does not compile at
-      # all without NASM — not "falls back to a slower path", does not build.
-      - name: Install NASM (rav1d, for AVIF)
-        uses: ilammy/setup-nasm@v1
       - name: Read rust-version from the manifest
         id: msrv
         run: echo "version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')" >> "$GITHUB_OUTPUT"
@@ -93,6 +67,9 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@v2
+      # What the build needs besides Rust - protoc, NASM - if the repository says.
+      - if: hashFiles('.github/actions/prepare/action.yml') != ''
+        uses: ./.github/actions/prepare
       - name: Build on the declared MSRV
         run: cargo check --all-targets
 
@@ -118,3 +95,29 @@ jobs:
           npm pack "dowel-ui@$version" --silent
           tar xzf "dowel-ui-$version.tgz"
           cmp package/dist/rust/nitid.rs "$GITHUB_WORKSPACE/assets/dowel/nitid.rs"
+
+  # The one check a release tag waits for: every job above passed, or was
+  # skipped on purpose. A tag held to the jobs themselves is held to their
+  # names, and the first matrix that changes makes GitHub wait for a job that
+  # no longer runs. `needs` alone would not do: a job whose dependency failed
+  # is skipped, and a required check that was skipped counts as passed - so
+  # this one runs always, and says.
+  ci:
+    name: ci
+    if: always()
+    needs:
+      - check
+      - msrv
+      - tokens
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          failed="$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key): \(.value.result)"' <<< "$NEEDS")"
+          if [ -n "$failed" ]; then
+            echo "$failed"
+            exit 1
+          fi
+          echo "every job passed"
