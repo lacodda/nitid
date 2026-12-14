@@ -292,8 +292,13 @@ fn the_rehearsal_asks_windows_for_a_thumbnail() {
 /// `rav1d` does not compile without NASM, and says so in a way that reads like
 /// something else. Every job that compiles has it - a release job that has not
 /// fails after the tag.
+///
+/// A job has it by installing it itself, or by taking the build's preparation
+/// (`.github/actions/prepare`, the line's standard) while that installs it.
 #[test]
 fn every_job_that_compiles_has_nasm() {
+    let prepare = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/prepare/action.yml")).unwrap_or_default();
+    let prepared_with_nasm = prepare.contains("ilammy/setup-nasm@");
     for (name, workflow) in workflows() {
         let mut jobs: Vec<&str> = workflow.split("\njobs:\n").nth(1).unwrap_or_default().split("\n  ").collect();
         // Split at two spaces also splits at four; a job starts where the
@@ -319,8 +324,9 @@ fn every_job_that_compiles_has_nasm() {
                         .iter()
                         .any(|command| line.starts_with(command))
                 });
+            let has_nasm = job.contains("ilammy/setup-nasm@") || (prepared_with_nasm && job.contains("uses: ./.github/actions/prepare"));
             assert!(
-                !compiles || job.contains("ilammy/setup-nasm@"),
+                !compiles || has_nasm,
                 "a job of {name} compiles nitid without NASM: {}",
                 job.lines().next().unwrap_or_default()
             );
