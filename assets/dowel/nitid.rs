@@ -5,7 +5,7 @@
 // defined; https://lacodda.github.io/dowel/reference/palettes/ says how.
 
 /// The `dowel-ui` release these values come from.
-pub const VERSION: &str = "1.4.0";
+pub const VERSION: &str = "1.5.0";
 
 /// The product, and the accent its palette is resolved on.
 pub const PRODUCT: &str = "nitid";
@@ -198,9 +198,9 @@ pub const DARK_CONTRAST_MORE: Palette = Palette {
     raise: rgba(31, 35, 42, 255),
     soft: rgba(255, 255, 255, 11),
     softer: rgba(255, 255, 255, 6),
-    line: rgba(237, 227, 229, 133),
-    line_2: rgba(237, 227, 229, 158),
-    edge: rgba(237, 227, 229, 179),
+    line: rgba(227, 229, 238, 133),
+    line_2: rgba(227, 229, 238, 158),
+    edge: rgba(227, 229, 238, 179),
     text: rgba(227, 229, 238, 255),
     dim: rgba(204, 206, 215, 255),
     faint: rgba(168, 171, 178, 255),
@@ -258,9 +258,9 @@ pub const LIGHT_CONTRAST_MORE: Palette = Palette {
     raise: rgba(255, 255, 255, 255),
     soft: rgba(48, 82, 108, 13),
     softer: rgba(48, 82, 108, 8),
-    line: rgba(47, 37, 40, 133),
-    line_2: rgba(47, 37, 40, 158),
-    edge: rgba(47, 37, 40, 179),
+    line: rgba(38, 39, 48, 133),
+    line_2: rgba(38, 39, 48, 158),
+    edge: rgba(38, 39, 48, 179),
     text: rgba(38, 39, 48, 255),
     dim: rgba(55, 56, 65, 255),
     faint: rgba(84, 86, 94, 255),
@@ -319,18 +319,30 @@ pub mod radius {
     pub const MD: f32 = 9.0;
     pub const LG: f32 = 12.0;
     pub const XL: f32 = 16.0;
-    pub const XXXL: f32 = 20.0;
+    pub const XXL: f32 = 20.0;
+    #[deprecated(note = "the step `2xl` is `XXL`; this name goes in 2.0")]
+    pub const XXXL: f32 = XXL;
 }
 
 /// Type steps, in pixels: the size, and the line height it is set on.
 pub mod text {
-    pub const XXXS: (f32, f32) = (10.0, 14.0);
+    pub const XXS: (f32, f32) = (10.0, 14.0);
+    #[deprecated(note = "the step `2xs` is `XXS`; this name goes in 2.0")]
+    pub const XXXS: (f32, f32) = XXS;
     pub const XS: (f32, f32) = (11.0, 15.0);
     pub const SM: (f32, f32) = (12.0, 16.0);
     pub const BASE: (f32, f32) = (14.0, 20.0);
     pub const LG: (f32, f32) = (16.0, 22.0);
     pub const XL: (f32, f32) = (18.0, 24.0);
-    pub const XXXL: (f32, f32) = (21.0, 28.0);
+    pub const XXL: (f32, f32) = (21.0, 28.0);
+    #[deprecated(note = "the step `2xl` is `XXL`; this name goes in 2.0")]
+    pub const XXXL: (f32, f32) = XXL;
+}
+
+/// Font families: the faces to try, in order. The last names are a stylesheet's, for a system to resolve.
+pub mod font_family {
+    pub const SANS: &[&str] = &["Segoe UI Variable Text", "Segoe UI", "system-ui", "-apple-system", "sans-serif"];
+    pub const MONO: &[&str] = &["ui-monospace", "Cascadia Code", "SF Mono", "Consolas", "monospace"];
 }
 
 /// Font weights.

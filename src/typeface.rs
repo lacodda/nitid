@@ -47,13 +47,18 @@ pub struct Face {
 /// dowel's regular weight, as a variable font's `wght` coordinate.
 const NORMAL: f32 = dowel::font_weight::NORMAL as f32;
 
-/// dowel's sans stack, as Windows has it.
+/// The faces of dowel's stacks that Windows keeps, and where it keeps them.
 ///
 /// "Segoe UI Variable Text" is the Text optical size of Windows 11's variable
 /// Segoe UI, at the regular weight: the face Windows sets its own body text in.
 /// Segoe UI is the same design as every Windows since Vista carries it, and it
-/// is also the wider of the two in what it covers.
-pub const SANS: [Face; 2] = [
+/// is also the wider of the two in what it covers. Cascadia Code comes with
+/// Windows 11; Consolas with every Windows since Vista.
+///
+/// The other names in dowel's stacks have no file here to read: `system-ui`,
+/// `sans-serif`, `ui-monospace` and `monospace` are a stylesheet's keywords,
+/// `-apple-system` and `SF Mono` another system's faces.
+const ON_WINDOWS: [Face; 4] = [
     Face {
         name: "Segoe UI Variable Text",
         file: "SegUIVar.ttf",
@@ -64,14 +69,6 @@ pub const SANS: [Face; 2] = [
         file: "segoeui.ttf",
         axes: &[],
     },
-];
-
-/// dowel's monospace stack, as Windows has it.
-///
-/// Cascadia Code comes with Windows 11; Consolas with every Windows since
-/// Vista. `ui-monospace` and `SF Mono`, between them in dowel's stack, are a
-/// browser's keyword and another system's face.
-pub const MONO: [Face; 2] = [
     Face {
         name: "Cascadia Code",
         file: "CascadiaCode.ttf",
@@ -83,6 +80,26 @@ pub const MONO: [Face; 2] = [
         axes: &[],
     },
 ];
+
+/// One of dowel's stacks as Windows has it: the faces of it Windows keeps,
+/// in the stack's order.
+fn on_windows(stack: &[&str]) -> Vec<Face> {
+    stack
+        .iter()
+        .filter_map(|name| ON_WINDOWS.iter().find(|face| face.name == *name))
+        .copied()
+        .collect()
+}
+
+/// dowel's sans stack, as Windows has it.
+pub fn sans() -> Vec<Face> {
+    on_windows(dowel::font_family::SANS)
+}
+
+/// dowel's monospace stack, as Windows has it.
+pub fn mono() -> Vec<Face> {
+    on_windows(dowel::font_family::MONO)
+}
 
 /// The faces read from the font folder, each with its bytes.
 #[derive(Default)]
@@ -111,8 +128,8 @@ impl Found {
                 .collect()
         };
         Self {
-            sans: read(&SANS),
-            mono: read(&MONO),
+            sans: read(&sans()),
+            mono: read(&mono()),
         }
     }
 
@@ -251,9 +268,20 @@ mod tests {
     /// one the rest of the line is set in.
     #[test]
     fn the_stacks_are_dowels_in_its_order() {
-        let names = |stack: &[Face]| stack.iter().map(|face| face.name).collect::<Vec<_>>();
-        assert_eq!(names(&SANS), ["Segoe UI Variable Text", "Segoe UI"]);
-        assert_eq!(names(&MONO), ["Cascadia Code", "Consolas"]);
+        let names = |stack: Vec<Face>| stack.iter().map(|face| face.name).collect::<Vec<_>>();
+        assert_eq!(names(sans()), ["Segoe UI Variable Text", "Segoe UI"]);
+        assert_eq!(names(mono()), ["Cascadia Code", "Consolas"]);
+    }
+
+    /// Every face nitid knows how to read is one dowel still names. A face
+    /// dowel renamed or dropped would otherwise sit here unread, and the
+    /// chrome would fall back a step without anything saying so.
+    #[test]
+    fn every_face_read_is_one_dowel_names() {
+        let named: Vec<&str> = dowel::font_family::SANS.iter().chain(dowel::font_family::MONO).copied().collect();
+        for face in ON_WINDOWS {
+            assert!(named.contains(&face.name), "{} is not in dowel's stacks {named:?}", face.name);
+        }
     }
 
     /// Without Windows' faces the interface is exactly what it was: egui's
@@ -273,8 +301,8 @@ mod tests {
     fn the_faces_found_go_in_front_of_the_bundled_ones() {
         let stand_in = || FontData::from_static(b"not read");
         let found = Found {
-            sans: SANS.iter().map(|face| (*face, stand_in())).collect(),
-            mono: vec![(MONO[1], stand_in())],
+            sans: sans().into_iter().map(|face| (face, stand_in())).collect(),
+            mono: vec![(mono()[1], stand_in())],
         };
         let fonts = found.definitions();
         let proportional = &fonts.families[&FontFamily::Proportional];
@@ -298,9 +326,10 @@ mod tests {
     #[test]
     fn a_variable_face_is_set_at_the_instance_dowel_names() {
         let coords = |face: &Face| face.data(Vec::new()).tweak.coords;
-        assert_eq!(coords(&SANS[0]), VariationCoords::new([(b"wght", 400.0), (b"opsz", 10.5)]));
-        assert_eq!(coords(&MONO[0]), VariationCoords::new([(b"wght", 400.0)]));
-        assert_eq!(coords(&SANS[1]), VariationCoords::default());
+        let (sans, mono) = (sans(), mono());
+        assert_eq!(coords(&sans[0]), VariationCoords::new([(b"wght", 400.0), (b"opsz", 10.5)]));
+        assert_eq!(coords(&mono[0]), VariationCoords::new([(b"wght", 400.0)]));
+        assert_eq!(coords(&sans[1]), VariationCoords::default());
     }
 
     /// Where Windows has the variable faces, they are drawn at dowel's
@@ -312,7 +341,7 @@ mod tests {
     #[test]
     fn windows_variable_faces_are_drawn_at_dowels_instance() {
         let fonts = folder().expect("WINDIR is set on Windows");
-        for face in SANS.iter().chain(&MONO).filter(|face| !face.axes.is_empty()) {
+        for face in ON_WINDOWS.iter().filter(|face| !face.axes.is_empty()) {
             let Ok(bytes) = std::fs::read(fonts.join(face.file)) else {
                 continue;
             };
@@ -336,7 +365,7 @@ mod tests {
     fn a_damaged_face_is_passed_over() {
         let folder = std::env::temp_dir().join(format!("nitid-typefaces-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(SANS[1].file), b"this is not a font").unwrap();
+        std::fs::write(folder.join(sans()[1].file), b"this is not a font").unwrap();
         let found = Found::in_folder(&folder);
         std::fs::remove_dir_all(&folder).ok();
         assert!(found.names().is_empty(), "a damaged file was kept: {:?}", found.names());

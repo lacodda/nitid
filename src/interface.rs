@@ -4573,7 +4573,7 @@ mod tests {
             let first = interface
                 .context()
                 .fonts(|fonts| fonts.definitions().families[&egui::FontFamily::Proportional].first().cloned());
-            let sans: Vec<&str> = crate::typeface::SANS.iter().map(|face| face.name).collect();
+            let sans: Vec<&str> = crate::typeface::sans().iter().map(|face| face.name).collect();
             assert!(
                 first.as_deref().is_some_and(|name| sans.contains(&name)),
                 "the interface is set in {first:?}, not in dowel's sans ({sans:?})"
