@@ -38,6 +38,7 @@ into it: they are where you look when a button is not where you expected.
 While the menu is open the toolbar stays down, wherever the pointer goes; a
 click or `Esc` puts it away, and `Esc` then does nothing else.
 
+<!-- historical versions -->
 **It is not on the way to the picture.** The first frame is the photograph
 alone; the interface is laid out after it and reaches the screen on a later
 frame. Measured on the installed v0.48.0 with a 12-megapixel JPEG, the layout
@@ -47,6 +48,7 @@ intent, and the numbers are a measurement of one release on one machine, not a
 promise. The startup promise is unchanged: first pixels in 407 to 509
 milliseconds on the same file that took 489 to 528 before the interface
 existed.
+<!-- /historical versions -->
 
 ## Light, dark and the line's colours
 

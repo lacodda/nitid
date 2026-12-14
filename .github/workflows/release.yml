@@ -211,8 +211,10 @@ jobs:
           try {
             # The server is a process that has only been started: asked at
             # once, it may not be listening yet, and the update then fails to
-            # connect (0x80072EFD, v0.48.0's first rehearsal) through no fault
-            # of the program. Wait until it answers.
+            # connect through no fault of the program. Wait until it answers.
+            # historical versions
+            # Seen as 0x80072EFD on v0.48.0's first rehearsal.
+            # /historical versions
             $listening = $false
             for ($i = 0; $i -lt 60 -and -not $listening; $i++) {
               try {

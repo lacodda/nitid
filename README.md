@@ -83,10 +83,12 @@ difference, not the function.
 $ nitid white-ibis.jpg
 ```
 
+<!-- historical versions -->
 The window is up in about 20 ms and the picture on screen in about a quarter
 of a second, from process start, on a 30-megapixel photograph. Run with
 `NITID_STARTUP_REPORT=1` and it says so for your own machine - here the
 installed v0.48.0 on a laptop's integrated graphics:
+<!-- /historical versions -->
 
 ```
 nitid: window created at 21.0 ms

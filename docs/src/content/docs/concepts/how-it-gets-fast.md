@@ -9,9 +9,11 @@ Speed here is not a faster decoder — it is a different order of operations:
 2. The full image decodes on a background thread and replaces it without a flicker.
 3. Neighbouring files in the folder are prefetched, so arrow keys never wait.
 
+<!-- historical versions -->
 Measured on the installed v0.48.0 with a 30-megapixel JPEG from a camera, on a
 laptop's integrated graphics, from process start (the line naming the
 display's profile left out):
+<!-- /historical versions -->
 
 ```
 nitid: typefaces read: Segoe UI Variable Text, Segoe UI, Cascadia Code, Consolas at 12.0 ms
