@@ -14,9 +14,9 @@
 
 Opening an image should not be an event. Most viewers make it one: a white
 flash, a spinner, a second of nothing while a 24-megapixel JPEG decodes. And
-when the picture finally lands, the colours are often not the ones in the file
-- the profile it carries was ignored, so the same photograph looks oversaturated
-here and correct in the editor it came from.
+when the picture finally lands, the colours are often not the ones in the
+file - the profile it carries was ignored, so the same photograph looks
+oversaturated here and correct in the editor it came from.
 
 nitid closes both. The embedded thumbnail is on screen in single-digit
 milliseconds while the full image decodes behind it, and the file's colour
