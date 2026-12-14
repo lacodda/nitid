@@ -315,3 +315,54 @@ fn one_resident_at_a_time_and_gone_when_told() {
     assert!(!nitid::testing::resident_running(&id));
     assert!(!nitid::testing::stop_resident(&id).expect("asking again"), "a resident was stopped twice");
 }
+
+/// A window the console binary opened is pinned as the windowed viewer.
+///
+/// The taskbar starts a pin with the executable of the window it was made
+/// from, unless the window says otherwise, and a window `nitid.exe` opened from
+/// a terminal flashed a console on every start from its pin. The shell reads
+/// what the window says from another process, the way this test does: so
+/// what it finds here is what a pin made now would start.
+#[test]
+fn a_pin_made_from_a_console_window_starts_the_windowed_viewer() {
+    use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_AppUserModel_RelaunchIconResource};
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let data = tempfile::tempdir().expect("a place for settings");
+    let first = folder.path().join("a.png");
+    picture(&first, 90);
+
+    let id = instance_id("pin");
+    let running = Running(viewer(data.path(), &id, &[first.as_os_str()]).spawn().expect("starting the viewer"));
+    let window = window_once_up(running.0.id());
+    title_saying(window, "a.png");
+
+    let read = |key| -> String {
+        // SAFETY: reads of a window handle Windows gave this test.
+        unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(window).and_then(|store| store.GetValue(key)) }
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+    };
+    // Said after the first frame, so it may come a moment after the title.
+    let deadline = Instant::now() + PATIENCE;
+    let command = loop {
+        let command = read(&PKEY_AppUserModel_RelaunchCommand);
+        if !command.is_empty() {
+            break command;
+        }
+        assert!(Instant::now() < deadline, "the window never said how it is started again");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let windowed = format!("\"{}\"", binary("nitidw.exe").display());
+    assert_eq!(command, windowed, "a pin would start something other than the windowed viewer");
+    assert_eq!(
+        read(&PKEY_AppUserModel_ID),
+        "lacodda.nitid",
+        "the shell reads the rest only under the window's own id"
+    );
+    assert!(
+        read(&PKEY_AppUserModel_RelaunchIconResource).starts_with(&binary("nitidw.exe").display().to_string()),
+        "the pin's icon is not the viewer's"
+    );
+}

@@ -17,6 +17,11 @@
 //! write, and an entry a person removes from the Jump List is forgotten by the
 //! start screen too.
 //!
+//! **A pin starts the windowed viewer.** The taskbar starts a pin with the
+//! executable of the window it was made from, so a pin made from a window a
+//! terminal opened was `nitid.exe`'s, and flashed a console on every start
+//! from it. The window says how it is started again instead (`Relaunch`).
+//!
 //! **Written off the event loop**, by a thread of its own: the shell's list is
 //! COM, loads part of Explorer into the process and costs milliseconds — fine
 //! behind a picture already on screen, not in front of one.
@@ -32,13 +37,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::E_ACCESSDENIED;
-use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Title};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HWND, PROPERTYKEY};
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource, PKEY_Title,
+};
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
     DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, SHGSI_ICONLOCATION, SHGetStockIconInfo, SHSTOCKICONINFO, SHStrDupW,
     SIID_FOLDER, SetCurrentProcessExplicitAppUserModelID, ShellLink,
@@ -72,6 +79,84 @@ pub(crate) fn name_link(link: &IShellLinkW) -> Result<()> {
     unsafe { store.SetValue(&PKEY_AppUserModel_ID, &text(APP_ID)?) }.context("naming the shortcut")?;
     unsafe { store.Commit() }.context("naming the shortcut")?;
     Ok(())
+}
+
+/// How a pin made from the viewer's window starts it again: `nitidw.exe`,
+/// whichever binary opened the window.
+///
+/// The taskbar starts a pin with the executable of the window it was made
+/// from, and a window the console binary opened is `nitid.exe`'s: a pin made
+/// from it opened a console beside the viewer on every start. A window can
+/// say otherwise in properties of its own, which the shell reads when it is
+/// pinned (ADR 0054): the command, the pin's name and its icon. The shell
+/// reads them only from a window that carries the application id itself, so
+/// the window is given `APP_ID` too — the name the process already goes by,
+/// so its button stays where it is.
+///
+/// The shell asks for the properties to be taken off before the window is
+/// destroyed. Dropping this takes them off, so it is dropped while the
+/// window is still there.
+pub struct Relaunch {
+    window: HWND,
+}
+
+impl Relaunch {
+    /// Tell the shell how `window` is started again.
+    ///
+    /// Nothing is said when there is no `nitidw.exe` beside this binary: a
+    /// pin that starts nothing is worse than one that flashes a console.
+    pub fn set(window: &winit::window::Window) -> Result<Option<Self>> {
+        let Some(viewer) = viewer() else {
+            return Ok(None);
+        };
+        Self::on(crate::com::hwnd_of(window)?, &viewer).map(Some)
+    }
+
+    /// Say it of any window: the viewer's, or a test's.
+    fn on(window: HWND, viewer: &Path) -> Result<Self> {
+        let store = store_of(window)?;
+        for (key, value) in relaunch_properties(viewer) {
+            // SAFETY: the value outlives the call, and the store copies it.
+            unsafe { store.SetValue(&key, &text(&value)?) }.context("telling the taskbar how the viewer is started again")?;
+        }
+        unsafe { store.Commit() }.context("telling the taskbar how the viewer is started again")?;
+        Ok(Self { window })
+    }
+}
+
+impl Drop for Relaunch {
+    fn drop(&mut self) {
+        // A window already gone has no store left to clear, and nothing to
+        // clear it for.
+        let Ok(store) = store_of(self.window) else {
+            return;
+        };
+        let empty = PROPVARIANT::default();
+        for (key, _) in relaunch_properties(Path::new("")) {
+            // SAFETY: an empty value, which is how the shell is told a
+            // property is gone.
+            let _ = unsafe { store.SetValue(&key, &empty) };
+        }
+        let _ = unsafe { store.Commit() };
+    }
+}
+
+/// The window's own properties, as the shell keeps them.
+fn store_of(window: HWND) -> Result<IPropertyStore> {
+    // SAFETY: a query about a window handle of this process.
+    unsafe { SHGetPropertyStoreForWindow(window) }.context("the window has no properties")
+}
+
+/// What a window says about how it is started again, for the viewer at
+/// `viewer`: the id first, which the rest are read under.
+fn relaunch_properties(viewer: &Path) -> [(PROPERTYKEY, String); 4] {
+    [
+        (PKEY_AppUserModel_ID, APP_ID.to_string()),
+        (PKEY_AppUserModel_RelaunchCommand, argument(viewer)),
+        (PKEY_AppUserModel_RelaunchDisplayNameResource, "nitid".to_string()),
+        // The first icon in the executable's resources: the mark (build.rs).
+        (PKEY_AppUserModel_RelaunchIconResource, format!("{},0", viewer.display())),
+    ]
 }
 
 /// One line of the Jump List.
@@ -420,6 +505,7 @@ impl JumpList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 
     fn entry(path: &Path, when: u64) -> Entry {
         Entry {
@@ -465,6 +551,52 @@ mod tests {
         }
         assert_eq!(picture_of("--peek"), None, "an argument that is not a picture was taken for one");
         assert_eq!(picture_of("\"\""), None);
+    }
+
+    /// A window says how it is started again while it is there, and says
+    /// nothing of it once that is taken off: the shell reads the one when the
+    /// window is pinned, and asks for the other before it is destroyed.
+    #[test]
+    fn a_window_says_how_it_is_started_again_until_it_is_dropped() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+        use windows::core::w;
+
+        // SAFETY: a hidden window of this test's, destroyed at the end.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("nitid relaunch test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("a window to test on");
+        let read = |key: &PROPERTYKEY| -> PROPVARIANT {
+            // SAFETY: a read of this test's own window.
+            unsafe { store_of(window).unwrap().GetValue(key) }.unwrap()
+        };
+        let viewer = PathBuf::from(r"C:\Programs\nitid\nitidw.exe");
+
+        let relaunch = Relaunch::on(window, &viewer).expect("the window took no properties");
+        assert_eq!(read(&PKEY_AppUserModel_ID).to_string(), APP_ID);
+        assert_eq!(read(&PKEY_AppUserModel_RelaunchCommand).to_string(), r#""C:\Programs\nitid\nitidw.exe""#);
+        assert_eq!(read(&PKEY_AppUserModel_RelaunchDisplayNameResource).to_string(), "nitid");
+        assert_eq!(read(&PKEY_AppUserModel_RelaunchIconResource).to_string(), r"C:\Programs\nitid\nitidw.exe,0");
+
+        drop(relaunch);
+        for (key, _) in relaunch_properties(&viewer) {
+            assert!(read(&key).is_empty(), "a property was left on the window: {}", read(&key));
+        }
+        // SAFETY: the window made above.
+        let _ = unsafe { DestroyWindow(window) };
     }
 
     /// The writer hears what the person removed, and leaves it off.

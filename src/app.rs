@@ -619,6 +619,11 @@ struct App {
     /// after the first frame, so the shell's work is never in front of it.
     #[cfg(windows)]
     jump_list_offered: bool,
+    /// How a pin made from the window starts the viewer again: told to the
+    /// shell with the Jump List, after the first frame, and taken back while
+    /// the window is still there to take it from (see `taskbar`).
+    #[cfg(windows)]
+    relaunch: Option<crate::taskbar::Relaunch>,
 }
 
 /// How a look from Explorer ends, which depends on how it began.
@@ -716,6 +721,8 @@ impl App {
             jump_list,
             #[cfg(windows)]
             jump_list_offered: false,
+            #[cfg(windows)]
+            relaunch: None,
         }
     }
 
@@ -5493,6 +5500,15 @@ impl App {
         if !self.jump_list_offered && (carries_image || starting.is_some()) {
             self.jump_list_offered = true;
             self.jump_list.show(self.recent.entries().to_vec());
+            // A pin that flashes a console is worse than none, but a viewer
+            // whose window could not say so is still a viewer: the failure is
+            // said and passed over.
+            if let Some(window) = self.window.as_deref() {
+                match crate::taskbar::Relaunch::set(window) {
+                    Ok(relaunch) => self.relaunch = relaunch,
+                    Err(error) => eprintln!("nitid: the taskbar: {error:#}"),
+                }
+            }
         }
     }
 }
@@ -6413,6 +6429,9 @@ impl ApplicationHandler<Event> for App {
         // the window goes first, so closing does not wait on it.
         #[cfg(windows)]
         {
+            // The shell asks for this before the window is destroyed, which
+            // happens once the loop has let it go.
+            self.relaunch = None;
             if let Some(window) = self.window.as_ref() {
                 window.set_visible(false);
             }

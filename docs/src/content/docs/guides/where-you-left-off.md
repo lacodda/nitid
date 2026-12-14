@@ -39,6 +39,9 @@ too, and one removed from the taskbar with **Remove from this list** is
 forgotten by the start screen. A drive that is not plugged in is left off
 both.
 
+A button pinned from any nitid window starts the viewer without a console,
+even when that window was opened from a terminal with `nitid photo.jpg`.
+
 With **Show recently opened items** turned off in Windows (Settings →
 Personalisation → Start), the taskbar shows no folders, which is what that
 setting asks for. The start screen keeps them: they are nitid's own.

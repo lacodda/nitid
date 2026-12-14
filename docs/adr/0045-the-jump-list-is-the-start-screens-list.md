@@ -4,7 +4,8 @@ Date: 2026-11-10
 
 ## Status
 
-Accepted.
+Accepted. The pin made from a terminal's window, left open in the second
+consequence, is settled by ADR 0054.
 
 ## Context
 
