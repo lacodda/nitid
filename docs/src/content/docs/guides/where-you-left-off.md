@@ -9,6 +9,8 @@ it has no file to show — so it shows where you have been.
 
 ## The start screen
 
+![The start screen: four folders as tiles, newest first, each showing the picture last looked at in it and when](/nitid/screens/start.webp)
+
 **One tile to a folder, newest first.** Each tile is the picture you were
 looking at when you last left that folder, with the folder's name, the
 picture's name and how long ago it was. Click a tile — or move to it with the

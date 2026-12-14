@@ -11,6 +11,8 @@ a slideshow and its pace, the picture being on another display, the folder
 being followed, a name pattern or the marks narrowing the walk — and
 everything else appears when you reach for it.
 
+![The toolbar down over a photograph of a white ibis: the mark and the file on the left, the actions across the rest, and the status line along the bottom](/nitid/screens/window.webp)
+
 Move the pointer to the top of the window and a toolbar comes down. It is the
 top bar every product of the lacodda line opens with: the mark and the name on
 the left — a click on them opens the start screen, as `O` does (see

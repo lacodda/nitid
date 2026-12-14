@@ -8,6 +8,8 @@ is a walk through the series against whichever frame is best so far — the eyes
 open in this one, the horizon straight in that one — and a viewer that can only
 show one picture at a time turns that walk into memory work.
 
+![Two frames of a burst side by side, a snowy egret catching a fish, with the table of what differs between them: exposure, aperture, the time taken and the file size](/nitid/screens/compare.webp)
+
 **`V` pins the picture on screen and puts the next one beside it.** The pinned
 picture stays where it is; the arrow keys walk the other one through the
 folder, so every frame of the burst meets the one to beat. On the last picture

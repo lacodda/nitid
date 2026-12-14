@@ -5,6 +5,8 @@ description: The histogram, the loupe and the colour tools that say what a pixel
 
 Two things that answer questions the picture on screen cannot.
 
+![A snowy egret with a fish, the histogram in the lower left corner and the Info panel on the right: size, format, depth, colour, file, path, and the camera, lens, exposure, aperture, ISO, compensation, focal length and the moment it was taken](/nitid/screens/reading.webp)
+
 **The histogram**, with `H`: what tones the picture is actually made of, in the
 corner rather than across the frame. The three channels are drawn in their own
 colours and add where they overlap, so a colour cast shows as the curves

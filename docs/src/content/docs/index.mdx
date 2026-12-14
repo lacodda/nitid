@@ -16,12 +16,15 @@ hero:
 
 import { Card, CardGrid } from '@astrojs/starlight/components';
 
+![nitid with a photograph of a white ibis on a branch: the toolbar along the top, the status line along the bottom](/nitid/screens/window.webp)
+
 <CardGrid stagger>
 	<Card title="On screen before the decode finishes" icon="rocket">
-		The embedded thumbnail is drawn in single-digit milliseconds while the
+		The embedded thumbnail is drawn as soon as the GPU is ready while the
 		full image decodes behind it, and the neighbours are prefetched. A
-		24-megapixel JPEG reaches the screen in about 128 ms from process start -
-		a figure a test holds to, so it cannot quietly slip.
+		30-megapixel JPEG reaches the screen in about a quarter of a second from
+		process start on a laptop's integrated graphics - in an order a test
+		holds to, so it cannot quietly slip.
 	</Card>
 	<Card title="The colours the file actually means" icon="approve-check">
 		nitid reads the profile out of the file, asks Windows what the display
@@ -48,3 +51,6 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 - **[Keys and commands](/nitid/reference/keys/)** - everything nitid answers to.
 - **[Formats](/nitid/reference/formats/)** - what opens, and what happens to each.
 - **[Honest color](/nitid/concepts/honest-color/)** - why the same photo looks different elsewhere.
+
+The photographs in the screenshots on this site are NASA's (Glenn Benson, Ben
+Smegelsky, Bill Ingalls), in the public domain.
