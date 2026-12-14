@@ -14,6 +14,8 @@ runs:
       # never installs would otherwise stop the build. The update may
       # report that and carry on; the install must not, so a package that
       # is genuinely missing still fails the job.
+      # A step of a composite action names its shell: there is no default.
+      shell: bash
       run: |
         sudo apt-get update || echo "apt-get update reported a problem with a repository; carrying on"
         sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
