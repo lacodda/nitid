@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.49.0] - 2026-12-14
+
+### Bug Fixes
+- Pin a terminal's window as the windowed viewer
+
+### Build
+- Move owned_ttf_parser off the yanked 0.25.1
+- Take ab_glyph 0.2.33 for owned_ttf_parser 0.25.3
+
+### CI
+- Wait for the feed server before rehearsing the update
+- Name the shell of the preparation's apt step
+
+### Documentation
+- Give the chrome's lag as measured on v0.48.0
+- Show the viewer at work
+- Keep a dash in Why from opening a list
+- Keep the versions of measurements as written
+
+### Features
+- Take dowel-ui 1.5.0 and its typeface stacks
+
+### Testing
+- Count NASM taken from the build's preparation
+
 ## [0.48.0] - 2026-12-09
 
 ### Bug Fixes
