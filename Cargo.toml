@@ -89,12 +89,12 @@ avif-parse = "2.1"
 # showed it; a test now holds every label on the bar to the fonts carried.
 egui = { version = "0.37.0", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
 egui-wgpu = "0.37.0"
-# `default-features = false` drops accessibility (`accesskit`) and the
-# X11/Wayland backends; `clipboard` is taken back because the Info panel copies
-# a field on click, which is what makes a coordinate or a lens name useful
-# rather than only visible. The full clipboard — the image itself, the path —
-# is still its own version later.
-egui-winit = { version = "0.37.0", default-features = false, features = ["clipboard"] }
+# `default-features = false` drops the X11/Wayland backends. `clipboard` is
+# taken back because the Info panel copies a field on click, which is what makes
+# a coordinate or a lens name useful rather than only visible; `accesskit`
+# since v0.50, because a toolbar of icons says nothing to a screen reader
+# without it (ADR 0058).
+egui-winit = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard"] }
 
 kamadak-exif = "0.6"
 # Reading EXIF and writing it are different crates: `kamadak-exif` only

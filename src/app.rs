@@ -188,6 +188,9 @@ enum Event {
     /// what came of it.
     #[cfg(windows)]
     Updates(crate::update::Said),
+    /// A screen reader wants to know what is in the window, or asked for
+    /// something in it to be pressed.
+    Accessibility(egui_winit::accesskit_winit::Event),
     /// What was picked in the open dialog — nothing, when it was cancelled —
     /// or why the dialog could not be shown.
     Chosen(Result<Vec<PathBuf>, String>),
@@ -195,6 +198,12 @@ enum Event {
     /// forgotten here too (`taskbar`).
     #[cfg(windows)]
     Unlisted,
+}
+
+impl From<egui_winit::accesskit_winit::Event> for Event {
+    fn from(event: egui_winit::accesskit_winit::Event) -> Self {
+        Self::Accessibility(event)
+    }
 }
 
 /// The start screen, while it is up.
@@ -5461,6 +5470,22 @@ impl App {
         }
     }
 
+    /// A screen reader came, asked for something, or went.
+    fn accessibility(&mut self, event: egui_winit::accesskit_winit::Event) {
+        use egui_winit::accesskit_winit::WindowEvent as Asked;
+        match event.window_event {
+            Asked::InitialTreeRequested => self.interface.context().enable_accesskit(),
+            Asked::ActionRequested(request) => {
+                if let Some(input) = self.input.as_mut() {
+                    input.on_accesskit_action_request(request);
+                }
+            }
+            Asked::AccessibilityDeactivated => self.interface.context().disable_accesskit(),
+        }
+        self.wants_frame = true;
+        self.request_redraw();
+    }
+
     /// Put the line between two compared pictures somewhere, and frame both
     /// for the room they have now.
     fn divide(&mut self, ratio: f32) {
@@ -6587,6 +6612,7 @@ impl ApplicationHandler<Event> for App {
                 self.wants_frame = true;
                 self.request_redraw();
             }
+            Event::Accessibility(event) => self.accessibility(event),
             Event::Hotkey => self.hotkey_pressed(),
             Event::Newest(found) => self.newest_found(found),
             Event::Chosen(chosen) => self.chosen(chosen),
@@ -6812,6 +6838,12 @@ impl ApplicationHandler<Event> for App {
             window.theme(),
             None,
         ));
+        // Said to Windows while the window is still hidden, which is the only
+        // time it can be: a screen reader asks a window what is in it, and
+        // this is who answers. Nothing is built until one does (ADR 0058).
+        if let Some(input) = self.input.as_mut() {
+            input.init_accesskit(event_loop, &window, self.proxy.clone());
+        }
         self.renderer = Some(renderer);
 
         let initial = std::mem::take(&mut self.initial);
