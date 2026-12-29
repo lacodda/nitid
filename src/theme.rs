@@ -321,7 +321,7 @@ pub fn visuals(palette: &Palette, dark: bool) -> egui::Visuals {
     visuals.extreme_bg_color = palette.bg;
     visuals.text_edit_bg_color = Some(palette.bg);
     visuals.faint_bg_color = palette.soft;
-    visuals.code_bg_color = palette.soft;
+    visuals.code.bg_color = palette.soft;
 
     visuals.selection.bg_fill = palette.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0, palette.accent);

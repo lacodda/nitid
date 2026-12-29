@@ -9,13 +9,13 @@
 //!
 //! Parsing happens once per file; redrawing is the cheap half.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result, bail};
 // usvg and tiny-skia arrive through resvg rather than as dependencies of
 // their own, so the three versions cannot drift apart.
 use resvg::tiny_skia;
-use resvg::usvg::{self, fontdb};
+use resvg::usvg;
 
 use crate::image_source::{DecodedImage, Depth};
 
@@ -47,7 +47,7 @@ impl VectorImage {
     /// size, a document past its element limit. None of that reaches the
     /// renderer.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let tree = usvg::Tree::from_data(bytes, &options(needs_fonts(bytes))).context("the SVG could not be parsed")?;
+        let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers(&*FONTS)).context("the SVG could not be parsed")?;
 
         let size = tree.size();
         let (width, height) = (size.width(), size.height());
@@ -93,56 +93,34 @@ impl VectorImage {
     }
 }
 
-/// Parsing options, shared by every SVG this build opens.
+/// What an SVG may refer to outside itself, the same for every one this build
+/// opens.
 ///
 /// Two things matter here and both are about treating the file as hostile.
-fn options(with_fonts: bool) -> usvg::Options<'static> {
-    usvg::Options {
+fn resolvers(font: &dyn usvg::FontResolver) -> usvg::Resolvers<'_> {
+    usvg::Resolvers {
         // An SVG may point `xlink:href` at another file, and usvg's default
         // resolver reads it straight off the disk. An image file is untrusted
         // input — opening one must never make the viewer fetch a path the
         // document chose — so every non-embedded reference is refused.
         // Embedded `data:` images still work, which is how a self-contained
         // SVG carries a bitmap.
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_href, _options| None),
+        image_href: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_href, _options, _resolvers| None),
             ..usvg::ImageHrefResolver::default()
         },
-        // Only a document that actually draws text pays for the font
-        // directory: loading it costs hundreds of milliseconds, which is most
-        // of the time an SVG takes to open, and the great majority of SVGs —
-        // icons, logos, diagrams — have no `<text>` in them at all.
-        fontdb: if with_fonts { Arc::clone(fonts()) } else { Arc::default() },
-        ..usvg::Options::default()
+        font,
     }
 }
 
-/// Whether the document draws text, and so needs real fonts to be loaded.
-///
-/// A conservative reading of the markup rather than a parse: `<text>` is what
-/// requires a font, and finding the substring cannot miss one. It can say yes
-/// where the answer is no — the word appearing inside a comment, say — and
-/// that costs a font scan for a file that did not need one, which is the safe
-/// direction to be wrong in.
-fn needs_fonts(bytes: &[u8]) -> bool {
-    bytes.windows(5).any(|window| window.eq_ignore_ascii_case(b"<text"))
-}
-
-/// The system fonts, loaded once.
+/// The system fonts, loaded once, when a document first draws text.
 ///
 /// `<text>` in an SVG needs real fonts to draw with, and finding them means
-/// scanning the whole Windows font directory — a fixed cost of tens of
-/// milliseconds that must not be paid per file, and must not be paid at all by
-/// someone who never opens an SVG. So it happens on first use and is then
-/// shared by every later parse.
-fn fonts() -> &'static Arc<fontdb::Database> {
-    static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
-    FONTS.get_or_init(|| {
-        let mut database = fontdb::Database::new();
-        database.load_system_fonts();
-        Arc::new(database)
-    })
-}
+/// scanning the whole Windows font directory: hundreds of milliseconds, which
+/// is most of the time an SVG takes to open. The great majority of SVGs —
+/// icons, logos, diagrams — have no `<text>` in them at all and never pay it,
+/// and every later document shares the first scan.
+static FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(usvg::FontdbResolver::system);
 
 /// Convert the pixmap's premultiplied samples to the straight alpha the
 /// renderer uploads.
@@ -218,16 +196,26 @@ mod tests {
         );
     }
 
-    /// Loading the font directory is most of the time an SVG takes to open —
-    /// hundreds of milliseconds warm, seconds on the first read of a machine's
-    /// 385 font files. A document without `<text>` must not pay it.
+    /// Finding the system's fonts takes hundreds of milliseconds, so only a
+    /// document that draws text may ask for them.
     #[test]
     fn only_a_document_with_text_asks_for_fonts() {
-        assert!(!needs_fonts(SQUARE));
-        assert!(needs_fonts(br##"<svg><text x="0" y="0">hello</text></svg>"##));
-        // Case-insensitive, and matched on the element rather than the word,
-        // so `textPath` and `<textArea` count too — both need a font.
-        assert!(needs_fonts(br##"<svg><TEXT>hi</TEXT></svg>"##));
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let asked = |document: &[u8]| {
+            let asked = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&asked);
+            let fonts = usvg::FontdbResolver::new(move || {
+                seen.store(true, Ordering::Relaxed);
+                usvg::fontdb::Database::new()
+            });
+            usvg::Tree::from_data(document, &usvg::Options::default(), &resolvers(&fonts)).expect("the document is sound");
+            asked.load(Ordering::Relaxed)
+        };
+
+        assert!(!asked(SQUARE), "a document without text looked for fonts");
+        let text = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><text x="0" y="12">hello</text></svg>"##;
+        assert!(asked(text), "a document with text did not look for fonts");
     }
 
     /// A document with text opens and draws whatever else it contains.

@@ -96,7 +96,7 @@ impl Icon {
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="white" stroke-width="{STROKE}" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
             self.drawing()
         );
-        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).ok()?;
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
         let mut pixmap = tiny_skia::Pixmap::new(side, side)?;
         let scale = side as f32 / 24.0;
         resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
@@ -159,7 +159,7 @@ mod tests {
         for icon in Icon::ALL {
             for side in SIDES {
                 let mask = icon.mask(side).unwrap_or_else(|| panic!("{icon:?} was not drawn at {side}"));
-                let covered: u32 = mask.pixels.iter().map(|pixel| u32::from(pixel.a())).sum();
+                let covered: u32 = mask.pixels().iter().map(|pixel| u32::from(pixel.a())).sum();
                 let whole = side * side * 255;
                 assert!(covered * 100 > whole * 2, "{icon:?} is all but empty at {side}: {covered} of {whole}");
                 assert!(covered * 100 < whole * 70, "{icon:?} is a filled block at {side}: {covered} of {whole}");
@@ -169,7 +169,7 @@ mod tests {
             let mask = icon.mask(96).expect("drawn above");
             let edge = (0..96).flat_map(|at| [(at, 0), (at, 95), (0, at), (95, at)]);
             for (x, y) in edge {
-                assert_eq!(mask.pixels[y * 96 + x].a(), 0, "{icon:?} touches the edge of its square at {x},{y}");
+                assert_eq!(mask.pixels()[y * 96 + x].a(), 0, "{icon:?} touches the edge of its square at {x},{y}");
             }
         }
     }
@@ -182,7 +182,7 @@ mod tests {
         for (index, icon) in Icon::ALL.iter().enumerate() {
             for other in &Icon::ALL[index + 1..] {
                 let (a, b) = (icon.mask(24).expect("drawn"), other.mask(24).expect("drawn"));
-                let apart: u32 = a.pixels.iter().zip(&b.pixels).map(|(a, b)| u32::from(a.a().abs_diff(b.a()))).sum();
+                let apart: u32 = a.pixels().iter().zip(b.pixels()).map(|(a, b)| u32::from(a.a().abs_diff(b.a()))).sum();
                 assert!(apart > 4 * 255, "{icon:?} and {other:?} are the same picture");
             }
         }
@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn an_icon_is_a_white_mask() {
         for icon in Icon::ALL {
-            for pixel in &icon.mask(32).expect("drawn").pixels {
+            for pixel in icon.mask(32).expect("drawn").pixels() {
                 assert!(
                     pixel.r() == pixel.a() && pixel.g() == pixel.a() && pixel.b() == pixel.a(),
                     "{icon:?} carries a colour: {pixel:?}"

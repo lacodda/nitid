@@ -63,7 +63,7 @@ jxl-oxide = { version = "0.12.6", features = ["moxcms"] }
 # toolchain beyond cargo — the alternatives all need vcpkg, meson or libclang
 # to build at all. It delivers sRGB rather than the file's own primaries, which
 # is a real limitation and is written down in ADR 0007.
-heif-oxide = "0.1.0"
+heif-oxide = "0.4.0"
 # AVIF, in two halves: `avif-parse` reads the container, `rav1d` decodes the
 # AV1 payload. `rav1d` is dav1d translated to Rust by the ISRG, so the format
 # whose C decoders were the reason for the sandbox does not need one — see
@@ -87,14 +87,14 @@ avif-parse = "2.1"
 # v0.46: 0.37 moved its emoji faces behind it, and the full-screen and gear
 # buttons on the toolbar had been empty boxes from v0.40 until a screenshot
 # showed it; a test now holds every label on the bar to the fonts carried.
-egui = { version = "0.37.0", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
-egui-wgpu = "0.37.0"
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu = "0.38.1"
 # `default-features = false` drops the X11/Wayland backends. `clipboard` is
 # taken back because the Info panel copies a field on click, which is what makes
 # a coordinate or a lens name useful rather than only visible; `accesskit`
 # since v0.50, because a toolbar of icons says nothing to a screen reader
 # without it (ADR 0058).
-egui-winit = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard"] }
+egui-winit = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard"] }
 
 kamadak-exif = "0.6"
 # Reading EXIF and writing it are different crates: `kamadak-exif` only
@@ -106,7 +106,7 @@ moxcms = "0.9"
 flate2 = "1.1.9"
 half = { version = "2.7.1", features = ["bytemuck"] }
 image-webp = "0.2"
-resvg = { version = "0.49.0", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts"] }
 
 [dev-dependencies]
 flate2 = "1.1.9"
@@ -116,7 +116,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # Fixtures for the JPEG XL tests, from an implementation independent of the
 # decoder they exercise. AGPL, and a test-only dependency for that reason: it
 # is never linked into the viewer and never reaches anyone installing it.
-jxl-encoder = { version = "0.3.1", default-features = false, features = ["std"] }
+jxl-encoder = { version = "0.4.1", default-features = false, features = ["std"] }
 moxcms = "0.9"
 naga = { version = "30", features = ["wgsl-in"] }
 tempfile = "3"
