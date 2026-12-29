@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.50.0] - 2026-12-29
+
+### Bug Fixes
+- Show the scene in the near-black it is written as
+
+### Build
+- Update the site's packages past their advisories
+
+### Documentation
+- Show and describe the interface with icons and menus
+- Name the one choice the toolbar has and the keys do not
+
+### Features
+- Walk a folder by either date, the size or the name
+- Add icons, a picture menu and dowel's controls
+- Tell a screen reader what the window shows
+
+### Refactoring
+- Split an area in a ratio rather than a window in half
+
 ## [0.49.0] - 2026-12-14
 
 ### Bug Fixes
