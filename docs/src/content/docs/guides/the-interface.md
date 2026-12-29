@@ -26,7 +26,8 @@ the marks and the comparison, the Info panel, the histogram, the clipping
 zebra, the eyedropper, a slideshow in order or shuffled, the other display,
 printing, and full screen, the settings and the keys. The buttons are icons:
 rest the pointer on one and it says what it does and which key does the same. It
-carries nothing the keyboard does not. Press `?` for the full list.
+carries nothing the keyboard does not, except the ways to split the window
+while two pictures are compared. Press `?` for the full list.
 
 **A narrow window keeps every button.** When the actions do not fit beside the
 mark and the name, the last groups go behind a `…` button at the right, whole
