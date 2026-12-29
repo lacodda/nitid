@@ -24,6 +24,7 @@ mod com;
 mod compare;
 mod config;
 mod console;
+mod controls;
 mod convert;
 mod crop;
 mod cull;
@@ -43,6 +44,7 @@ mod histogram;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hotkey;
 mod icon;
+mod icons;
 mod image_source;
 mod info;
 #[cfg(windows)]

@@ -41,6 +41,11 @@ fn interface_code() -> String {
     before_tests(&source("src/interface.rs")).expect("src/interface.rs no longer has its test module where this gate looks for it")
 }
 
+/// What draws the interface: what is on the screen, and how a control looks.
+fn drawing_code() -> [(&'static str, String); 2] {
+    [("src/interface.rs", interface_code()), ("src/controls.rs", source("src/controls.rs"))]
+}
+
 /// A source file up to its test module, or `None` when it has none.
 ///
 /// The module is found line by line rather than by a string with `\n` in it:
@@ -51,19 +56,21 @@ fn before_tests(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines
         .windows(2)
-        .position(|pair| pair[0].trim_end() == "#[cfg(test)]" && pair[1].trim_end().starts_with("mod tests"))?;
+        .position(|pair| pair[0].trim_end() == "#[cfg(test)]" && pair[1].trim_end().ends_with("mod tests {"))?;
     Some(lines[..start].join("\n"))
 }
 
 #[test]
 fn the_interface_writes_no_colour_by_hand() {
-    let found = typed_colours(&interface_code());
-    assert!(
-        found.is_empty(),
-        "src/interface.rs writes these colours itself; take them from `crate::theme` \
-         (a dowel token, or a named exception there with its reason):\n{}",
-        found.iter().map(|(line, text)| format!("  {line}: {text}")).collect::<Vec<_>>().join("\n")
-    );
+    for (file, code) in drawing_code() {
+        let found = typed_colours(&code);
+        assert!(
+            found.is_empty(),
+            "{file} writes these colours itself; take them from `crate::theme` \
+             (a dowel token, or a named exception there with its reason):\n{}",
+            found.iter().map(|(line, text)| format!("  {line}: {text}")).collect::<Vec<_>>().join("\n")
+        );
+    }
 }
 
 #[test]
@@ -80,13 +87,16 @@ fn the_gate_sees_a_colour_when_there_is_one() {
     );
     // The test module is found whichever line ending the checkout has.
     for ending in ["\n", "\r\n"] {
-        let text = ["let a = 1;", "#[cfg(test)]", "mod tests {", "}"].join(ending);
-        assert_eq!(before_tests(&text).as_deref(), Some("let a = 1;"), "line ending {ending:?}");
+        for module in ["mod tests {", "pub(crate) mod tests {"] {
+            let text = ["let a = 1;", "#[cfg(test)]", module, "}"].join(ending);
+            assert_eq!(before_tests(&text).as_deref(), Some("let a = 1;"), "{module:?}, line ending {ending:?}");
+        }
     }
     // And the part of the interface it reads is the whole of it rather than a
     // stub: the toolbar and the status line are both in there.
-    let code = interface_code();
-    assert!(code.contains("fn toolbar(") && code.contains("fn status_line("));
+    let [(_, interface), (_, controls)] = drawing_code();
+    assert!(interface.contains("fn toolbar(") && interface.contains("fn status_line("));
+    assert!(controls.contains("pub fn icon_button(") && controls.contains("pub fn dialog<"));
 }
 
 #[test]

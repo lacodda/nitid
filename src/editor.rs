@@ -59,6 +59,55 @@ mod windows_shell {
         unsafe { ShellExecuteExW(&mut info) }.with_context(|| format!("no program is registered to edit {}", super::name_of(path)))
     }
 
+    /// Show the file in its folder, selected, in Explorer.
+    ///
+    /// The shell's own call rather than `explorer.exe /select`: it brings up
+    /// the window that already has the folder open instead of adding one, and
+    /// a name with a comma in it does not have to survive a command line.
+    pub fn reveal(path: &Path) -> Result<()> {
+        use windows::Win32::UI::Shell::{ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName};
+
+        let _com = crate::com::Com::begin();
+        let file = wide(path.as_os_str());
+        let mut item = std::ptr::null_mut();
+        // SAFETY: `file` is NUL-terminated and outlives the call, and `item`
+        // is where the shell writes the list it allocates.
+        unsafe { SHParseDisplayName(PCWSTR(file.as_ptr()), None, &mut item, 0, None) }
+            .with_context(|| format!("Windows cannot find {}", super::name_of(path)))?;
+        // SAFETY: `item` came from the call above, names a file rather than a
+        // folder - so no list of children is needed - and is freed once.
+        let shown = unsafe { SHOpenFolderAndSelectItems(item, None, 0) };
+        // SAFETY: the shell allocated it and nothing else holds it.
+        unsafe { ILFree(Some(item)) };
+        shown.with_context(|| format!("Explorer would not show {}", super::name_of(path)))
+    }
+
+    /// Ask, with Windows' own dialog, which program to open the file in, and
+    /// open it there.
+    ///
+    /// Returns when the dialog has been answered. Closing it is an answer.
+    pub fn choose(path: &Path) -> Result<()> {
+        use windows::Win32::Foundation::ERROR_CANCELLED;
+        use windows::Win32::UI::Shell::{OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHOpenWithDialog};
+
+        let _com = crate::com::Com::begin();
+        let file = wide(path.as_os_str());
+        let asking = OPENASINFO {
+            pcszFile: PCWSTR(file.as_ptr()),
+            pcszClass: PCWSTR::null(),
+            // Open it once: which program is the default for a kind of file is
+            // a question for Windows' settings, not for a viewer to put in
+            // passing.
+            oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
+        };
+        // SAFETY: the strings in `asking` belong to this frame and outlive the
+        // call, which returns only once the dialog is gone.
+        match unsafe { SHOpenWithDialog(None, &asking) } {
+            Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => Ok(()),
+            shown => shown.context("Windows could not ask which program to use"),
+        }
+    }
+
     /// Start a named program on the file.
     ///
     /// `spawn`, never `status`: this returns to a viewer that has a frame to
@@ -94,6 +143,14 @@ mod elsewhere {
         bail!("the editor a file type is registered to is a Windows idea")
     }
 
+    pub fn reveal(_path: &Path) -> Result<()> {
+        bail!("Explorer is a Windows idea")
+    }
+
+    pub fn choose(_path: &Path) -> Result<()> {
+        bail!("the dialog that chooses a program is a Windows idea")
+    }
+
     pub fn run(program: &Path, path: &Path) -> Result<()> {
         if program.as_os_str().is_empty() {
             anyhow::bail!("no program set");
@@ -107,10 +164,10 @@ mod elsewhere {
 }
 
 #[cfg(windows)]
-pub use windows_shell::{edit, run};
+pub use windows_shell::{choose, edit, reveal, run};
 
 #[cfg(not(windows))]
-pub use elsewhere::{edit, run};
+pub use elsewhere::{choose, edit, reveal, run};
 
 /// What to call a path in a message: its last component, or the whole path
 /// when it has none.

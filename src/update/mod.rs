@@ -371,6 +371,12 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
+/// Ask once, on a thread of its own, because a person pressed the button for it
+/// in the settings, and hand the answer to `tell`.
+pub fn check(tell: impl FnOnce(Said) + Send + 'static) {
+    std::thread::spawn(move || tell(attempt(Version::current(), Who::Person)));
+}
+
 /// Ask on a thread of its own from now on, for as long as this process lives.
 ///
 /// Its own thread because an answer can take a minute and the resident's window

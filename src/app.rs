@@ -24,14 +24,14 @@ use moxcms::ColorProfile;
 use crate::animation::Player;
 use crate::color::{self, ColorTransform};
 use crate::compare::{self, Layout, Which};
-use crate::config::{Config, Opening, Wheel};
+use crate::config::{Arrangement, Config, Opening, Order, Wheel};
 use crate::folder::Folder;
 use crate::format::Format;
 use crate::gpu::Renderer;
 use crate::gpu::{Overlay, Painted, Pane, Screen, Slot};
 use crate::histogram::Histogram;
 use crate::image_source::{self, Depth, Fidelity, LoadedImage, Orientation};
-use crate::interface::{Action, Interface, RecentAction, Status};
+use crate::interface::{Action, Interface, RecentAction, Request as MenuRequest, Status};
 use crate::loader::{Asked, Decoded, Loader, Request};
 use crate::minimap::Thumbnail;
 use crate::pattern::Pattern;
@@ -181,6 +181,13 @@ enum Event {
     /// The newest picture in the remembered folders, found after a press of
     /// the hotkey — or none in any of them.
     Newest(Option<PathBuf>),
+    /// Something asked of Windows did not happen, and why: Explorer would not
+    /// show the file, or there was no asking which program to use.
+    Unanswered(String),
+    /// GitHub was asked about a newer release from the settings, and this is
+    /// what came of it.
+    #[cfg(windows)]
+    Updates(crate::update::Said),
     /// What was picked in the open dialog — nothing, when it was cancelled —
     /// or why the dialog could not be shown.
     Chosen(Result<Vec<PathBuf>, String>),
@@ -290,6 +297,9 @@ struct Shown {
 struct Comparison {
     layout: Layout,
     pinned: Pinned,
+    /// Where the line between the two is, side by side: how much of the way
+    /// across, or down, the pinned one takes.
+    ratio: f32,
     /// The blink's clock. Restarted whenever a blink begins, so it always
     /// opens on the picture that was already up.
     blink: compare::Blink,
@@ -302,6 +312,16 @@ impl Comparison {
     /// Which picture fills the window, while blinking.
     fn showing(&self, now: Instant) -> Which {
         self.blink.showing(now)
+    }
+
+    /// The two panes `area` is cut into, and which way.
+    fn cut(&self, area: compare::Rect, arrangement: Arrangement, gutter: u32) -> (compare::Split, [compare::Rect; 2]) {
+        let split = match arrangement {
+            Arrangement::Vertical => compare::Split::Across,
+            Arrangement::Horizontal => compare::Split::Down,
+            Arrangement::Auto => compare::split_for(self.pinned.size, (area.2, area.3), gutter),
+        };
+        (split, compare::panes(area, split, gutter, self.ratio))
     }
 }
 
@@ -545,6 +565,8 @@ struct App {
     /// Only ever set by `NITID_EXIT_AFTER_FIRST_FRAME=idle:<ms>`, which is
     /// how the gate measures what a still picture costs.
     idle_deadline: Option<Instant>,
+    /// When the interface asked to be laid out again, if it did.
+    interface_due: Option<Instant>,
     /// The crop being framed, while the crop mode is up.
     ///
     /// `None` is the ordinary state: cropping is a mode a person enters, does
@@ -697,6 +719,7 @@ impl App {
             reading: None,
             shown_once: false,
             idle_deadline: None,
+            interface_due: None,
             comparing: None,
             slideshow: None,
             presentation: None,
@@ -1213,6 +1236,7 @@ impl App {
         self.comparing = Some(Comparison {
             layout,
             pinned,
+            ratio: 0.5,
             blink: compare::Blink::new(Instant::now()),
             drawn: None,
         });
@@ -1380,17 +1404,30 @@ impl App {
     fn pane_rects(&self) -> Option<(compare::Split, [compare::Rect; 2])> {
         let comparison = self.comparing.as_ref().filter(|comparison| comparison.layout == Layout::Side)?;
         let window = self.renderer.as_ref()?.size(Screen::Main)?;
-        let gutter = self.gutter();
-        let split = compare::split_for(comparison.pinned.size, window, gutter);
-        Some((split, compare::panes((0, 0, window.0, window.1), split, gutter, 0.5)))
+        Some(comparison.cut(self.compared_area(window, Layout::Side), self.config.behaviour.split, self.gutter()))
+    }
+
+    /// The part of the window two compared pictures have: what the bars that
+    /// stay up beside them leave. Side by side that is the toolbar too, which
+    /// holds the choice of split; a blink has only the lines at the bottom.
+    fn compared_area(&self, window: (u32, u32), layout: Layout) -> compare::Rect {
+        let scale = self.scale_factor();
+        let (top, bottom) = self.interface.taken_by_comparison();
+        let pixels = |points: f32| (points * scale).round() as u32;
+        let top = if layout == Layout::Side { pixels(top).min(window.1) } else { 0 };
+        (0, top, window.0, window.1.saturating_sub(top + pixels(bottom)))
     }
 
     /// The size the picture on screen is framed against: its pane while two
     /// are side by side, the whole window otherwise.
     fn picture_area(&self) -> (u32, u32) {
-        match self.pane_rects() {
-            Some((_, [_, current])) => (current.2, current.3),
-            None => self.window_size(),
+        match (self.pane_rects(), self.comparing.as_ref()) {
+            (Some((_, [_, current])), _) => (current.2, current.3),
+            (None, Some(comparison)) => {
+                let area = self.compared_area(self.window_size(), comparison.layout);
+                (area.2, area.3)
+            }
+            (None, None) => self.window_size(),
         }
     }
 
@@ -1603,6 +1640,17 @@ impl App {
         // pointer has to be told: the toolbar's own rule only answers to
         // where the pointer is.
         self.interface.set_chrome(self.config.appearance);
+        if self.comparing.is_some() {
+            self.fit_to_area();
+        }
+        // The folder that is open takes the new order too. A selection keeps
+        // its own until it is asked for one.
+        let order = self.config.behaviour.order;
+        if let Some(folder) = self.folder.as_mut().filter(|folder| folder.order().is_some_and(|now| now != order)) {
+            folder.reorder(order);
+            self.set_title();
+            self.prefetch_neighbours();
+        }
         // A show that is running takes the new pace at once.
         if let Some(show) = self.slideshow.as_mut() {
             show.clock.set_interval(Duration::from_secs(u64::from(self.config.slideshow.interval)));
@@ -1940,16 +1988,17 @@ impl App {
             view: framed(&pinned_view, rect),
             orientation: comparison.pinned.orientation(),
         };
+        // The other display has no bars on it.
+        let area = if mirrored { whole } else { self.compared_area(window, comparison.layout) };
         match comparison.layout {
             Layout::Side => {
                 let gutter = (compare::GUTTER * scale_factor).round() as u32;
-                let split = compare::split_for(comparison.pinned.size, window, gutter);
-                let [left, right] = compare::panes((0, 0, window.0, window.1), split, gutter, 0.5);
-                vec![pinned(left), current(right)]
+                let (_, [first, second]) = comparison.cut(area, self.config.behaviour.split, gutter);
+                vec![pinned(first), current(second)]
             }
             Layout::Blink => match comparison.showing(now) {
-                Which::Pinned => vec![pinned(whole)],
-                Which::Current => vec![current(whole)],
+                Which::Pinned => vec![pinned(area)],
+                Which::Current => vec![current(area)],
             },
         }
     }
@@ -2254,12 +2303,32 @@ impl App {
         if self.boxed() {
             return;
         }
-        // The toolbar's menu is put away by Esc before anything else hears
-        // it: to the viewer a bare Esc ends the program, and a key meant for
-        // a menu must not close the window behind it.
-        if key == Key::Named(NamedKey::Escape) && self.interface.close_menu() {
+        // A menu is put away by Esc before anything else hears it, and so is
+        // a sheet: to the viewer a bare Esc ends the program, and a key meant
+        // for what is in front must not close the window behind it.
+        let settings = self.interface.settings_shown();
+        if key == Key::Named(NamedKey::Escape) && (self.interface.close_menu() || (!settings && self.interface.close_sheet())) {
+            self.wants_frame = true;
             self.request_redraw();
             return;
+        }
+        // The settings dim the window behind them because it waits. Two keys
+        // are still the viewer's: the ones that put them away.
+        if settings && !puts_settings_away(&key) {
+            return;
+        }
+        if self.interface.menu_open() {
+            match in_a_menu(&key) {
+                // egui walks the menu with these, and has heard them already.
+                InMenu::Walks => return,
+                InMenu::Leaves => {}
+                // Anything else is a key of the viewer's, which the menu was
+                // open to look up. It is done, and the menu is done with.
+                InMenu::Acts => {
+                    self.interface.close_menu();
+                    self.wants_frame = true;
+                }
+            }
         }
         // The start screen answers its own keys: the arrows move between
         // tiles there, and the keys that act on a picture have no picture to
@@ -2383,6 +2452,10 @@ impl App {
             // "change this name", and typing should replace it.
             Key::Named(NamedKey::F2) => self.begin_rename(),
             Key::Character(character) => match character.as_str() {
+                // The order the arrows walk the folder in, and the other way
+                // round.
+                "a" => self.step_order(false),
+                "A" => self.step_order(true),
                 "+" | "=" => self.zoom(1.0),
                 "-" | "_" => self.zoom(-1.0),
                 "0" => self.reframe(Reframe::Fit),
@@ -4645,8 +4718,8 @@ impl App {
         }
 
         let quoted = crate::clipboard::quote_for_shell(&shown.path.display().to_string());
-        self.interface.context().copy_text(quoted);
-        self.interface.toast("path copied", Instant::now());
+        self.interface.context().copy_text(quoted.clone());
+        self.interface.done("path copied", quoted, Instant::now());
         self.request_redraw();
     }
 
@@ -5137,6 +5210,8 @@ impl App {
         Status {
             name,
             position,
+            order: self.folder.as_ref().and_then(Folder::order),
+            filed: self.shown.as_ref().is_some_and(|shown| !shown.pasted),
             size: self.shown.as_ref().map(|shown| shown.size),
             format: self.shown.as_ref().and_then(|shown| shown.format),
             depth: self.shown.as_ref().map(|shown| shown.depth),
@@ -5198,9 +5273,9 @@ impl App {
                 egui::vec2(width as f32 / scale, height as f32 / scale),
             )
         };
-        let panes = match self.pane_rects() {
-            Some((_, [pinned, current])) => [to_points(pinned), to_points(current)],
-            None => [to_points((0, 0, window.0, window.1)); 2],
+        let (split, panes) = match self.pane_rects() {
+            Some((split, [pinned, current])) => (Some(split), [to_points(pinned), to_points(current)]),
+            None => (None, [to_points(self.compared_area(window, comparison.layout)); 2]),
         };
 
         let pinned = &comparison.pinned;
@@ -5230,6 +5305,11 @@ impl App {
             },
             pinned_name: pinned.name.clone(),
             pinned_mark: pinned.mark,
+            pinned_size: pinned.size,
+            pinned_file_size: pinned.file_size,
+            arrangement: self.config.behaviour.split,
+            split: split.unwrap_or(compare::Split::Across),
+            ratio: comparison.ratio,
             table,
         })
     }
@@ -5260,6 +5340,10 @@ impl App {
             return None;
         }
         self.wants_frame = false;
+        // Side by side the bar stays: the pictures are laid out under it, and
+        // the choice of split is on it.
+        let side = self.comparing.as_ref().is_some_and(|comparison| comparison.layout == Layout::Side);
+        self.interface.hold_toolbar(side);
 
         let window = self.window.clone()?;
         let input = self.input.as_mut()?;
@@ -5277,6 +5361,12 @@ impl App {
         // and then silence for as long as nothing happens, with a toast up or
         // without one.
         let unfinished = output.viewport_output.values().any(|viewport| viewport.repaint_delay.is_zero());
+        // And when a frame is due later: a hint comes up once the pointer has
+        // rested for half a second, which is half a second in which nothing
+        // happens and nothing would wake the loop. Up to v0.49 nobody asked,
+        // and a hint appeared only when the hand trembled.
+        let later = output.viewport_output.values().map(|viewport| viewport.repaint_delay).min();
+        self.interface_due = later.filter(|delay| !delay.is_zero() && *delay < LONGEST_WAIT).map(|delay| now + delay);
         input.handle_platform_output(&window, output.platform_output);
 
         // Worth a milestone of its own: this is where the interface could
@@ -5329,6 +5419,13 @@ impl App {
         if let Some(asked) = self.interface.take_recent() {
             self.act_on_start(asked);
         }
+        // What a menu asked for, and the settings' button for updates.
+        if let Some(request) = self.interface.take_request() {
+            self.act_on_request(request);
+        }
+        if self.interface.take_check_updates() {
+            self.check_updates();
+        }
         // What the choice in the box would cost, refreshed while it is up: the
         // format can be changed in it, and a warning about the format chosen a
         // moment ago is worse than none.
@@ -5341,6 +5438,111 @@ impl App {
             self.request_redraw();
         }
         action
+    }
+
+    /// Do what a line of a menu asked for: what its key would have done.
+    fn act_on_request(&mut self, request: MenuRequest) {
+        match request {
+            MenuRequest::Sort(order) => self.sort(order),
+            MenuRequest::Edit => self.open_in_program(None),
+            MenuRequest::Program(digit) => self.open_in_program(Some(digit)),
+            MenuRequest::ChooseProgram => self.ask_the_shell(crate::editor::choose),
+            MenuRequest::ShowInExplorer => self.ask_the_shell(crate::editor::reveal),
+            MenuRequest::CopyPicture => self.copy_picture(),
+            MenuRequest::CopyPath => self.copy_path(),
+            MenuRequest::Wallpaper => self.wallpaper_picture(),
+            MenuRequest::Delete => self.recycle_current(),
+            MenuRequest::Arrange(arrangement) => {
+                self.config.behaviour.split = arrangement;
+                self.config.save();
+                self.divide(0.5);
+            }
+            MenuRequest::Divide(ratio) => self.divide(ratio),
+        }
+    }
+
+    /// Put the line between two compared pictures somewhere, and frame both
+    /// for the room they have now.
+    fn divide(&mut self, ratio: f32) {
+        if let Some(comparison) = self.comparing.as_mut() {
+            comparison.ratio = ratio;
+        }
+        self.fit_to_area();
+        self.refresh();
+    }
+
+    /// Hand the file on screen to something of Windows' that takes its time:
+    /// on a thread of its own, so that the window is not frozen behind it.
+    fn ask_the_shell(&mut self, ask: fn(&Path) -> anyhow::Result<()>) {
+        let Some(path) = self.file_on_screen() else {
+            return;
+        };
+        let proxy = self.proxy.clone();
+        let asked = std::thread::Builder::new().name("shell".into()).spawn(move || {
+            if let Err(error) = ask(&path) {
+                let _ = proxy.send_event(Event::Unanswered(format!("{error:#}")));
+            }
+        });
+        if let Err(error) = asked {
+            self.report(anyhow::Error::new(error));
+        }
+    }
+
+    /// Walk the folder in another order, and every folder opened after it. The
+    /// picture on screen stays; what changes is what is next to it.
+    fn sort(&mut self, order: Order) {
+        self.config.behaviour.order = order;
+        self.config.save();
+        if let Some(folder) = self.folder.as_mut() {
+            folder.reorder(order);
+        }
+        self.interface
+            .toast(format!("sorted by {}, {}", order.key.label().to_lowercase(), order.first()), Instant::now());
+        self.set_title();
+        self.prefetch_neighbours();
+        self.request_redraw();
+    }
+
+    /// `A`: the next order. `Shift+A`: the same one, the other way round.
+    ///
+    /// A selection goes the way it was handed over until it is asked to sort,
+    /// so the first press of either gives it the order every folder has.
+    fn step_order(&mut self, turn: bool) {
+        let Some(folder) = self.folder.as_ref() else {
+            return;
+        };
+        let order = match folder.order() {
+            None => self.config.behaviour.order,
+            Some(order) if turn => order.reversed(),
+            Some(order) => order.next(),
+        };
+        self.sort(order);
+    }
+
+    /// Ask GitHub about a newer release now, because the button was pressed.
+    fn check_updates(&mut self) {
+        #[cfg(windows)]
+        {
+            self.interface.set_update_status(Some("Asking GitHub…".to_string()));
+            let proxy = self.proxy.clone();
+            crate::update::check(move |said| {
+                let _ = proxy.send_event(Event::Updates(said));
+            });
+        }
+        self.wants_frame = true;
+        self.request_redraw();
+    }
+
+    /// Open the menu of the picture under the pointer.
+    fn open_context_menu(&mut self) {
+        if self.shown.is_none() || self.interface.waited_for() {
+            return;
+        }
+        let scale = self.scale_factor();
+        let (x, y) = self.cursor_position();
+        self.interface.open_context_menu((x / scale, y / scale));
+        self.wants_frame = true;
+        self.request_redraw();
     }
 
     /// Do what a toolbar button asked for.
@@ -5513,6 +5715,50 @@ impl App {
     }
 }
 
+/// The longest the interface is waited for. egui says "never" as a very long
+/// time, and an instant that far off does not exist.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// Whose a key is while a menu is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InMenu {
+    /// The menu's: it moves along it, or chooses.
+    Walks,
+    /// The viewer's, and the menu stays: `A` steps through the orders the menu
+    /// shows, and a modifier is only on its way to another key.
+    Leaves,
+    /// The viewer's, and the menu goes.
+    Acts,
+}
+
+fn in_a_menu(key: &Key) -> InMenu {
+    match key {
+        Key::Named(
+            NamedKey::ArrowUp
+            | NamedKey::ArrowDown
+            | NamedKey::ArrowLeft
+            | NamedKey::ArrowRight
+            | NamedKey::Home
+            | NamedKey::End
+            | NamedKey::Enter
+            | NamedKey::Space
+            | NamedKey::Tab,
+        ) => InMenu::Walks,
+        Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::AltGraph | NamedKey::Super | NamedKey::CapsLock) => InMenu::Leaves,
+        Key::Character(character) if character.eq_ignore_ascii_case("a") => InMenu::Leaves,
+        _ => InMenu::Acts,
+    }
+}
+
+/// The keys that close the settings: `Esc`, and the one that opened them.
+fn puts_settings_away(key: &Key) -> bool {
+    match key {
+        Key::Named(NamedKey::Escape) => true,
+        Key::Character(character) => character == ",",
+        _ => false,
+    }
+}
+
 /// Where a key moves the keyboard on the start screen, or `None` for a key that
 /// does not move it.
 ///
@@ -5588,7 +5834,9 @@ fn handled(key: &Key) -> bool {
         ) => true,
         Key::Character(character) => matches!(
             character.as_str(),
-            "x" | "X"
+            "a" | "A"
+                | "x"
+                | "X"
                 | "e"
                 | "E"
                 | "f"
@@ -5948,8 +6196,6 @@ fn pans(modifiers: winit::keyboard::ModifiersState) -> bool {
     !modifiers.control_key()
 }
 
-/// Whether this is the loupe's key.
-///
 /// The key a press means, whatever the keyboard layout.
 ///
 /// A letter is what a Latin layout prints, and otherwise where the key is:
@@ -5959,8 +6205,9 @@ fn pans(modifiers: winit::keyboard::ModifiersState) -> bool {
 /// what this reads them by. The rule the line keeps (dowel's shortcuts, kilna's
 /// chords): a Latin letter is taken as typed, any other press of a letter key
 /// as the letter on the key, capital when Shift is held — which is how every
-/// arm of `handle_key` tells `r` from `R`. Everything else — arrows, digits,
-/// `?` typed with Shift — is taken as it arrives.
+/// arm of `handle_key` tells `r` from `R`. The comma goes by the same rule: a
+/// Russian layout has `б` on it. Everything else — arrows, digits, `?` typed
+/// with Shift — is taken as it arrives.
 fn latin_key(logical: &Key, physical: &winit::keyboard::PhysicalKey, shift: bool) -> Key {
     use winit::keyboard::{KeyCode, PhysicalKey};
 
@@ -5997,6 +6244,9 @@ fn latin_key(logical: &Key, physical: &winit::keyboard::PhysicalKey, shift: bool
             KeyCode::KeyX => 'x',
             KeyCode::KeyY => 'y',
             KeyCode::KeyZ => 'z',
+            // The one mark among the viewer's keys that a Russian layout puts
+            // a letter on: the settings' own.
+            KeyCode::Comma if !shift => ',',
             _ => return logical.clone(),
         },
         PhysicalKey::Unidentified(_) => return logical.clone(),
@@ -6005,6 +6255,8 @@ fn latin_key(logical: &Key, physical: &winit::keyboard::PhysicalKey, shift: bool
     Key::Character(letter.to_string().into())
 }
 
+/// Whether this is the loupe's key.
+///
 /// Its own function because the loupe is answered twice — on the press and on
 /// the release — and the two must name the same key or it would stick down.
 fn is_loupe(key: &Key) -> bool {
@@ -6321,6 +6573,20 @@ impl ApplicationHandler<Event> for App {
                 self.request_redraw();
             }
             Event::Pictured(made) => self.pictured(made),
+            Event::Unanswered(why) => {
+                self.interface.toast(why, Instant::now());
+                self.request_redraw();
+            }
+            #[cfg(windows)]
+            Event::Updates(said) => {
+                let status = match said.words() {
+                    Some((title, text)) => format!("{title}. {text}"),
+                    None => "A newer release is installing itself. The next window you open is the new nitid.".to_string(),
+                };
+                self.interface.set_update_status(Some(status));
+                self.wants_frame = true;
+                self.request_redraw();
+            }
             Event::Hotkey => self.hotkey_pressed(),
             Event::Newest(found) => self.newest_found(found),
             Event::Chosen(chosen) => self.chosen(chosen),
@@ -6353,6 +6619,11 @@ impl ApplicationHandler<Event> for App {
             self.rescan_folder();
         }
         self.put_up_owed_arrival();
+        if self.interface_due.is_some_and(|due| Instant::now() >= due) {
+            self.interface_due = None;
+            self.wants_frame = true;
+            self.request_redraw();
+        }
 
         // The idle gate's window has run out: quit so it can read what the
         // still picture cost. Checked here because this is where the loop
@@ -6410,6 +6681,8 @@ impl ApplicationHandler<Event> for App {
             self.idle_deadline,
             // Only after the folder changed: a quiet folder adds no wake.
             self.rescan_due,
+            // Only while the interface has something of its own coming up.
+            self.interface_due,
         ];
         let flow = wakes.into_iter().flatten().fold(self.idle_until(), |flow, due| match flow {
             ControlFlow::WaitUntil(other) => ControlFlow::WaitUntil(other.min(due)),
@@ -6658,6 +6931,15 @@ impl ApplicationHandler<Event> for App {
             // of tile: egui has both, and the picture behind it gets neither.
             WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. } if self.start.is_some() => {}
 
+            // Over a menu, a panel or a dialog both are the interface's. The
+            // photograph under a button used to be taken hold of along with
+            // the button, and the wheel over the Info panel scrolled it and
+            // zoomed the picture at once.
+            WindowEvent::MouseWheel { .. }
+            | WindowEvent::MouseInput {
+                state: ElementState::Pressed, ..
+            } if claimed => {}
+
             WindowEvent::MouseWheel { delta, .. } => {
                 let mut notches = match delta {
                     MouseScrollDelta::LineDelta(_, lines) => lines,
@@ -6728,6 +7010,7 @@ impl ApplicationHandler<Event> for App {
                     self.dragging = false;
                     self.pressed_at = None;
                 }
+                (MouseButton::Right, ElementState::Pressed) => self.open_context_menu(),
                 (MouseButton::Middle, ElementState::Pressed) if self.config.gestures.middle_toggles => {
                     self.reframe(Reframe::Toggle);
                 }
@@ -6901,137 +7184,47 @@ mod tests {
     /// the old letter, and all 616 tests stayed green. The action-to-key tests
     /// hold the wiring and never read the words.
     ///
-    /// Asserted on the source text because the hints are literals handed to
-    /// `egui` with nothing to read them back from — the same trade the crop
-    /// gate below makes: a weaker test than driving the interface, against no
-    /// test at all for something the user reads.
+    /// Read from the bar's own list since the buttons became data (v0.50).
+    /// Before that the source was taken apart for its string literals, which
+    /// is a gate that goes blind when the code is written another way.
     #[test]
     fn every_toolbar_hint_names_the_key_its_own_button_asks_for() {
-        let source = include_str!("interface.rs");
-        let toolbar = source.split("fn toolbar(").nth(1).expect("interface.rs has a `toolbar`");
-        let body = toolbar.split("\n/// One toolbar button").next().expect("a body");
-
-        // Each button pairs a hint with the action it asks for, in that order:
-        // `button(ui, "Fit", "Fit to window  (0)", showing, Action::Fit)`, or
-        // the same across several lines for a `toggle`. So the hint is the
-        // last string literal before an `Action::…`, and the pair is what this
-        // reads.
-        let mut checked = 0;
-        let mut literal = None;
-        let pattern = regex_lite_strings(body);
-        for token in pattern {
-            match token {
-                Token::Text(text) => literal = Some(text),
-                Token::Action(name) => {
-                    let Some(hint) = literal.take() else { continue };
-                    let Some((ctrl, named)) = key_named_in(&hint) else { continue };
-                    let Some(action) = action_named(&name) else { continue };
-
-                    // Ctrl is part of the key: a hint saying `Ctrl+P` over a
-                    // button pressing a bare `P` would promise printing and
-                    // mark the picture kept.
-                    let asks = match (ctrl, key_for(action)) {
-                        (false, Press::Bare(Key::Character(asks))) | (true, Press::Ctrl(Key::Character(asks))) => asks,
-                        // A named key: the hint spells it out ("F11") and this
-                        // gate does not rebuild that mapping from text.
-                        (false, Press::Bare(Key::Named(_))) | (true, Press::Ctrl(Key::Named(_))) => continue,
-                        (_, press) => panic!("the toolbar hint {hint:?} tells the user {named:?}, but its button presses {press:?}"),
-                    };
-
-                    // Case is compared only where it carries meaning. A bare
-                    // letter is answered in both cases — the hints write `(R)`
-                    // for a key `key_for` states as "r" — but `Shift+R` and
-                    // `R` are different keys, and the shifted form arrives as
-                    // the capital, so a hint saying `Shift+` has to match one.
-                    let shifted = named.chars().next().is_some_and(char::is_uppercase) && asks.chars().next().is_some_and(char::is_uppercase);
-                    let agrees = if named.chars().any(char::is_alphabetic) && !shifted {
-                        named.eq_ignore_ascii_case(asks.as_str())
-                    } else {
-                        named.as_str() == asks.as_str()
-                    };
-                    assert!(agrees, "the toolbar hint {hint:?} tells the user {named:?}, but its button asks for {asks:?}",);
-                    checked += 1;
-                }
-            }
+        let hints = crate::interface::tests::hints();
+        assert!(hints.len() >= 20, "only {} hints were read from the toolbar", hints.len());
+        for (hint, action) in hints {
+            let named = key_named_in(hint).unwrap_or_else(|| panic!("the hint {hint:?} names no key"));
+            assert_eq!(named, plain(key_for(action)), "{hint:?} tells the user one key and its button presses another");
         }
-
-        // A gate that found nothing to check has quietly stopped working: the
-        // hints could all have been rewritten into a shape it no longer reads.
-        assert!(
-            checked >= 8,
-            "only {checked} toolbar hints were checked, so this gate is no longer reading them"
-        );
     }
 
-    enum Token {
-        Text(String),
-        Action(String),
-    }
-
-    /// The string literals and `Action::…` names of a block of source, in the
-    /// order they appear.
-    fn regex_lite_strings(body: &str) -> Vec<Token> {
-        let mut out = Vec::new();
-        let bytes: Vec<char> = body.chars().collect();
-        let mut at = 0;
-        while at < bytes.len() {
-            if bytes[at] == '"' {
-                let mut text = String::new();
-                at += 1;
-                while at < bytes.len() && bytes[at] != '"' {
-                    text.push(bytes[at]);
-                    at += 1;
-                }
-                at += 1;
-                out.push(Token::Text(text));
-                continue;
-            }
-            if bytes[at..].starts_with(&['A', 'c', 't', 'i', 'o', 'n', ':', ':']) {
-                let mut name = String::new();
-                at += "Action::".len();
-                while at < bytes.len() && (bytes[at].is_alphanumeric() || bytes[at] == '_') {
-                    name.push(bytes[at]);
-                    at += 1;
-                }
-                out.push(Token::Action(name));
-                continue;
-            }
-            at += 1;
-        }
-        out
-    }
-
-    /// The key a hint names in its parenthesised tail, if it names one this
-    /// gate can compare: a single character, optionally with `Shift`, and
-    /// whether Ctrl is held for it.
+    /// The key in the brackets a hint ends with, and whether Ctrl is held.
     ///
-    /// Named keys (`F11`) are skipped rather than guessed at — `key_for`
-    /// answers them with `Key::Named`, and a gate that tried to rebuild those
-    /// from text would be a second copy of the mapping.
-    fn key_named_in(hint: &str) -> Option<(bool, String)> {
-        let open = hint.rfind('(')?;
-        let close = hint.rfind(')')?;
-        if close < open || !hint[close + 1..].trim().is_empty() {
-            return None;
-        }
-        let named = &hint[open + 1..close];
-        let ctrl = named.starts_with("Ctrl+");
-        let named = named.strip_prefix("Ctrl+").unwrap_or(named);
-        let bare = named.strip_prefix("Shift+").unwrap_or(named);
-        // One ASCII character. The arrow glyphs are a single character too and
-        // stand for named keys, which `key_for` answers with `Key::Named` —
-        // comparing those here would mean rebuilding that mapping from text.
-        if bare.chars().count() != 1 || !bare.is_ascii() {
-            return None;
-        }
-        // Shift arrives as the capital letter, which is how the viewer reads
-        // it and how `key_for` states it.
-        Some((ctrl, if named.starts_with("Shift+") { bare.to_uppercase() } else { bare.to_string() }))
+    /// Shift arrives as the capital letter, which is how the viewer reads it
+    /// and how `key_for` states it; without it a letter is answered in both
+    /// cases, and the hints write `(R)` for a key `key_for` states as "r".
+    fn key_named_in(hint: &str) -> Option<(bool, Key)> {
+        let named = hint.trim_end().strip_suffix(')')?.rsplit_once('(')?.1;
+        let (ctrl, named) = match named.strip_prefix("Ctrl+") {
+            Some(rest) => (true, rest),
+            None => (false, named),
+        };
+        let key = match named {
+            "←" => Key::Named(NamedKey::ArrowLeft),
+            "→" => Key::Named(NamedKey::ArrowRight),
+            "F11" => Key::Named(NamedKey::F11),
+            _ => match named.strip_prefix("Shift+") {
+                Some(letter) => Key::Character(letter.to_uppercase().into()),
+                None => Key::Character(named.to_lowercase().into()),
+            },
+        };
+        Some((ctrl, key))
     }
 
-    /// The `Action` a name stands for, for the ones this gate compares.
-    fn action_named(name: &str) -> Option<Action> {
-        EVERY_ACTION.into_iter().find(|action| format!("{action:?}") == name)
+    fn plain(press: Press) -> (bool, Key) {
+        match press {
+            Press::Bare(key) => (false, key),
+            Press::Ctrl(key) => (true, key),
+        }
     }
 
     /// A crop never lands on a file that is already there.
@@ -7717,6 +7910,11 @@ mod tests {
             latin_key(&Key::Named(NamedKey::ArrowLeft), &PhysicalKey::Code(KeyCode::ArrowLeft), false),
             Key::Named(NamedKey::ArrowLeft)
         );
+        // The settings' key is a comma, and on a Russian layout a letter is on
+        // it; with Shift it is another key altogether.
+        let comma = PhysicalKey::Code(KeyCode::Comma);
+        assert_eq!(latin_key(&Key::Character("б".into()), &comma, false), Key::Character(",".into()));
+        assert_eq!(latin_key(&Key::Character("Б".into()), &comma, true), Key::Character("Б".into()));
         // And the Russian layout's letters reach the arms that answer them.
         assert!(handled(&latin_key(&Key::Character("м".into()), &PhysicalKey::Code(KeyCode::KeyV), false)));
     }

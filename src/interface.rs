@@ -20,15 +20,17 @@ use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
 use crate::color::Passport;
-use crate::compare::{Layout, Table, Which};
+use crate::compare::{Layout, Split, Table, Which};
 use crate::config::{
-    Appearance, Behaviour, Chrome, Config, Copies, Gestures, MAX_ZOOM_STEP, MIN_ZOOM_STEP, Minimap, Opening, Order, Programs, SortKey, Sorting, Tools, Units, Updates,
-    Wheel,
+    Appearance, Arrangement, Behaviour, Chrome, Config, Copies, Gestures, MAX_ZOOM_STEP, MIN_ZOOM_STEP, Minimap, Opening, Order, Programs, SortKey, Sorting,
+    Tools, Units, Updates, Wheel,
 };
+use crate::controls::{self, Face, Item, Mark, Over};
 use crate::eyedropper::{NEIGHBOURHOOD_RADIUS, NEIGHBOURHOOD_SIDE, Neighbourhood, Reading};
 use crate::format::Format;
 use crate::gpu::Backdrop;
 use crate::histogram::{BUCKETS, Histogram};
+use crate::icons::Icon;
 use crate::image_source::Depth;
 use crate::metadata::Metadata;
 use crate::minimap::Thumbnail;
@@ -58,14 +60,47 @@ const TOOLBAR_HEIGHT: f32 = 40.0;
 /// How far above the bottom of the window the crop bar sits.
 const CROP_BAR_HEIGHT: f32 = 78.0;
 
-/// What the button holding the rest of the toolbar says.
-const MORE: &str = "…";
+/// How tall the status line is, and the strip over it that names two pictures
+/// being compared.
+pub const STATUS_HEIGHT: f32 = 32.0;
+pub const STRIP_HEIGHT: f32 = 52.0;
+
+/// What the button holding the rest of the toolbar is called.
+const MORE: &str = "The rest of the toolbar";
 
 /// The menu behind that button, by a name of its own rather than one egui
 /// derives from the button: the toolbar asks whether it is open to decide
 /// whether to stay, and the button's own id moves with the groups beside it.
 fn overflow_id() -> egui::Id {
     egui::Id::unique("toolbar overflow")
+}
+
+/// The box the order of the pictures is chosen in, opened from the count in
+/// the status line. Named for the same reason: `Esc` has to find it.
+fn sort_id() -> egui::Id {
+    egui::Id::unique("sort order")
+}
+
+/// The menu of the picture, opened where the right button was pressed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ContextMenu {
+    /// A name of its own for every opening. Opened again under the same one,
+    /// the menu would be a menu that was there already, and egui closes those
+    /// on the release of the very press that moved it.
+    id: egui::Id,
+    at: egui::Pos2,
+}
+
+/// The heavier face for a word that has to stand out. egui's own `strong` is a
+/// colour, and the words are already in the strongest one there is.
+trait Semibold {
+    fn semibold(self) -> Self;
+}
+
+impl Semibold for egui::RichText {
+    fn semibold(self) -> Self {
+        self.family(crate::theme::strong_family())
+    }
 }
 
 /// What the status line says about the picture on screen.
@@ -79,6 +114,12 @@ pub struct Status {
     /// Position in the folder, one-based, and how many there are. `None` when
     /// there is only one image to look at.
     pub position: Option<(usize, usize)>,
+    /// The order the pictures are walked in. `None` for a selection nobody has
+    /// asked to sort, which goes the way it was handed over.
+    pub order: Option<Order>,
+    /// Whether what is on screen is a file, which a picture off the clipboard
+    /// is not: there is nothing to show in Explorer and nothing to delete.
+    pub filed: bool,
     /// The image's own size in pixels, after orientation.
     pub size: Option<(u32, u32)>,
     pub format: Option<Format>,
@@ -237,6 +278,14 @@ pub struct Compared {
     pub showing: Which,
     pub pinned_name: String,
     pub pinned_mark: crate::cull::Mark,
+    pub pinned_size: (u32, u32),
+    pub pinned_file_size: Option<u64>,
+    /// How the panes are to be arranged, as it was chosen.
+    pub arrangement: Arrangement,
+    /// How they are arranged: what was chosen, or what suits the two pictures.
+    pub split: Split,
+    /// Where the line between them is, as a fraction of the way across or down.
+    pub ratio: f32,
     /// How the two differ, field by field.
     pub table: Table,
 }
@@ -329,6 +378,38 @@ pub enum Action {
     Print,
 }
 
+/// What a menu asks for that is not a button on the bar: a line of the menu
+/// the right button opens, a choice of order, the split of a comparison.
+///
+/// Its own type rather than more variants of [`Action`], for the reason the
+/// crop bar's is: every `Action` is one key and no two are the same key, and
+/// "sort by size" and "open in the third program" are neither.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Request {
+    /// Walk the folder in this order.
+    Sort(Order),
+    /// Open the file in the program that edits it.
+    Edit,
+    /// Open it in the program set for this digit.
+    Program(usize),
+    /// Let Windows ask which program to open it in.
+    ChooseProgram,
+    /// Show the file in its folder, in Explorer.
+    ShowInExplorer,
+    /// Copy the picture, as `Ctrl+C` does.
+    CopyPicture,
+    /// Copy the path, quoted, as `Ctrl+Shift+C` does.
+    CopyPath,
+    /// Put the picture on the desktop.
+    Wallpaper,
+    /// Send the file to the recycle bin.
+    Delete,
+    /// Arrange the two pictures of a comparison this way.
+    Arrange(Arrangement),
+    /// Put the line between them here.
+    Divide(f32),
+}
+
 /// What the crop bar asks for.
 ///
 /// Its own type rather than more variants of [`Action`], and the reason is a
@@ -350,13 +431,20 @@ pub enum CropAction {
 }
 
 /// A short-lived message: "path copied", "moved to the recycle bin".
-///
-/// Nothing raises one yet — the actions that will are versions away — but the
-/// interface stage is where it costs nothing to build, and a notification that
-/// arrives with the feature that needs it tends to arrive as a dialog instead.
 struct Toast {
     text: String,
+    /// What was done it to, when the words say something was done: the path
+    /// that is on the clipboard now. A message that carries one is told as good
+    /// news, with a tick.
+    about: Option<String>,
     raised: Instant,
+}
+
+/// A message as one frame draws it.
+struct Message {
+    text: String,
+    about: Option<String>,
+    opacity: f32,
 }
 
 impl Toast {
@@ -492,6 +580,16 @@ pub struct Interface {
     recent_columns: usize,
     /// What the start screen asked for this frame, waiting to be collected.
     recent_action: Option<RecentAction>,
+    /// What a menu asked for this frame, waiting to be collected.
+    request: Option<Request>,
+    /// Whether the settings' button for asking about updates was pressed.
+    check_updates: bool,
+    /// The menu of the picture, while it is up, and how many there have been.
+    context_menu: Option<ContextMenu>,
+    context_menus: u64,
+    /// Whether the toolbar stays whatever the pointer does: a comparison side
+    /// by side is laid out under it, and its button for the split is on it.
+    toolbar_held: bool,
     /// The tile the screen last scrolled into view. A step of the keyboard
     /// that leaves the rows on screen brings the new tile into view once,
     /// rather than pinning the scroll to the selection and fighting the wheel.
@@ -575,7 +673,7 @@ impl Interface {
         context.set_fonts(crate::typeface::bundled());
         // The chrome is the line's, in whichever theme the system is in and
         // at the contrast it asks for. The scene behind the photograph is not
-        // chrome and does not follow: it is the renderer's neutral grey in
+        // chrome and does not follow: it is the renderer's near-black in
         // both, see `theme`.
         crate::theme::apply(&context, crate::theme::Contrast::of_system());
         Self {
@@ -612,6 +710,11 @@ impl Interface {
             recent_textures: HashMap::new(),
             recent_columns: 1,
             recent_action: None,
+            request: None,
+            check_updates: false,
+            context_menu: None,
+            context_menus: 0,
+            toolbar_held: false,
             recent_revealed: None,
             hotkey_text: None,
             hotkey_status: None,
@@ -852,6 +955,71 @@ impl Interface {
         std::mem::take(&mut self.wallpaper_stop)
     }
 
+    /// What a menu asked for, if one did this frame.
+    pub fn take_request(&mut self) -> Option<Request> {
+        self.request.take()
+    }
+
+    /// Whether the button that asks about updates was pressed.
+    pub fn take_check_updates(&mut self) -> bool {
+        std::mem::take(&mut self.check_updates)
+    }
+
+    /// Put away the sheet in front — the keys, or the passport — and say whether
+    /// there was one. `Esc` asks: a sheet with a cross on it is a thing the key
+    /// closes, and to the viewer a bare `Esc` ends the program.
+    pub fn close_sheet(&mut self) -> bool {
+        if self.keys_shown {
+            self.keys_shown = false;
+        } else if self.passport_shown {
+            self.passport_shown = false;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Open the menu of the picture where the pointer is, or put it away.
+    ///
+    /// `at` is in logical points. Pressed again elsewhere the menu moves
+    /// there, which is what every menu of this kind does.
+    pub fn open_context_menu(&mut self, at: (f32, f32)) {
+        self.context_menus += 1;
+        let menu = ContextMenu {
+            id: egui::Id::unique("picture menu").with(self.context_menus),
+            at: egui::pos2(at.0, at.1),
+        };
+        egui::Popup::close_all(&self.context);
+        egui::Popup::open_id(&self.context, menu.id);
+        self.context_menu = Some(menu);
+        self.owed_frame = true;
+    }
+
+    /// Whether a dialog is up that the window behind it waits for.
+    ///
+    /// Asked by the viewer before it answers a press or the wheel: over the
+    /// dimmed picture neither is meant for the picture.
+    pub fn waited_for(&self) -> bool {
+        self.settings_shown || self.typing() || self.saving() || self.cleaning()
+    }
+
+    /// Hold the toolbar up, or leave it to the pointer again.
+    pub fn hold_toolbar(&mut self, held: bool) {
+        if self.toolbar_held != held {
+            self.toolbar_held = held;
+            self.follow_pointer(self.pointer);
+        }
+    }
+
+    /// What the chrome takes of the window from the top and from the bottom
+    /// while two pictures are compared, in logical points: the toolbar, then
+    /// the status line and the strip over it.
+    pub fn taken_by_comparison(&self) -> (f32, f32) {
+        let top = if self.chrome.toolbar == Chrome::Never { 0.0 } else { TOOLBAR_HEIGHT };
+        let status = if self.chrome.status_line == Chrome::Never { 0.0 } else { STATUS_HEIGHT };
+        (top, STRIP_HEIGHT + status)
+    }
+
     /// What the start screen asked for, if it asked this frame.
     pub fn take_recent(&mut self) -> Option<RecentAction> {
         self.recent_action.take()
@@ -914,7 +1082,8 @@ impl Interface {
         let shown = match self.chrome.toolbar {
             Chrome::Always => true,
             Chrome::Never => false,
-            Chrome::Hover if self.toolbar_shown && self.menu_open() => true,
+            Chrome::Hover if self.toolbar_held => true,
+            Chrome::Hover if self.toolbar_shown && egui::Popup::is_id_open(&self.context, overflow_id()) => true,
             Chrome::Hover => match pointer {
                 Some((_, y)) if self.toolbar_shown => y <= TOOLBAR_REVEAL.max(TOOLBAR_HEIGHT),
                 Some((_, y)) => y <= TOOLBAR_REVEAL,
@@ -926,12 +1095,16 @@ impl Interface {
         changed
     }
 
-    /// Whether the menu holding the rest of the toolbar is open.
+    /// Whether a menu is open: the rest of the toolbar, the order of the
+    /// pictures, or the menu of the picture.
     pub fn menu_open(&self) -> bool {
-        egui::Popup::is_id_open(&self.context, overflow_id())
+        [Some(overflow_id()), Some(sort_id()), self.context_menu.map(|menu| menu.id)]
+            .into_iter()
+            .flatten()
+            .any(|id| egui::Popup::is_id_open(&self.context, id))
     }
 
-    /// Close the toolbar's menu, and say whether it was open.
+    /// Close the menu that is open, and say whether there was one.
     ///
     /// Asked by the viewer before `Esc` does anything else. egui closes the
     /// menu on the key by itself, but the viewer hears the key as well, and
@@ -944,7 +1117,8 @@ impl Interface {
     pub fn close_menu(&mut self) -> bool {
         let open = self.menu_open();
         if open {
-            egui::Popup::close_id(&self.context, overflow_id());
+            egui::Popup::close_all(&self.context);
+            self.context_menu = None;
             self.follow_pointer(self.pointer);
             self.owed_frame = true;
         }
@@ -958,6 +1132,16 @@ impl Interface {
     pub fn toast(&mut self, text: impl Into<String>, now: Instant) {
         self.toasts.push(Toast {
             text: text.into(),
+            about: None,
+            raised: now,
+        });
+    }
+
+    /// Say that something was done, and what it was done with.
+    pub fn done(&mut self, text: impl Into<String>, about: impl Into<String>, now: Instant) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            about: Some(about.into()),
             raised: now,
         });
     }
@@ -1027,11 +1211,23 @@ impl Interface {
         let sorting_set = config.sorting.any();
         let programs_set = config.programs.any();
         let hotkey_in_use = config.behaviour.hotkey.map(|hotkey| hotkey.to_string());
-        let toasts: Vec<(String, f32)> = self
+        // The crosses of the two sheets, pressed this frame.
+        let mut keys_closed = false;
+        let mut passport_closed = false;
+        let mut check_updates = false;
+        let toasts: Vec<Message> = self
             .toasts
             .iter()
-            .filter_map(|toast| toast.opacity(now).map(|opacity| (toast.text.clone(), opacity)))
+            .filter_map(|toast| {
+                toast.opacity(now).map(|opacity| Message {
+                    text: toast.text.clone(),
+                    about: toast.about.clone(),
+                    opacity,
+                })
+            })
             .collect();
+        let menu = self.context_menu;
+        let mut request = None;
 
         let mut action = None;
         // Whether the settings dialog changed anything this frame. The caller
@@ -1051,10 +1247,18 @@ impl Interface {
                 recent_action = recent_screen(ui, recents, &mut recent_textures, &mut recent_columns, &mut recent_revealed);
             } else {
                 if toolbar_shown {
-                    action = toolbar(ui, status, info_shown, histogram_shown, &mut mark_texture);
+                    let (pressed, asked) = toolbar(ui, status, info_shown, histogram_shown, &mut mark_texture);
+                    action = pressed;
+                    request = asked;
                 }
                 if status_shown {
-                    action = action.or(status_line(ui, status));
+                    let (pressed, asked) = status_line(ui, status);
+                    action = action.or(pressed);
+                    request = request.or(asked);
+                }
+                if let Some(compared) = &status.compared {
+                    comparison_strip(ui, status, compared);
+                    request = request.or(divider_handle(ui, compared));
                 }
                 if info_shown {
                     info_panel(ui, status);
@@ -1072,11 +1276,13 @@ impl Interface {
                     crop_action = crop_overlay(ui, crop);
                 }
                 if let Some(passport) = &status.passport {
-                    action = action.or(passport_panel(ui, passport));
+                    let (pressed, closed) = passport_panel(ui, passport);
+                    action = action.or(pressed);
+                    passport_closed = closed;
                 }
             }
             if keys_shown {
-                key_sheet(ui, sorting_set, programs_set, hotkey_in_use.clone());
+                keys_closed = key_sheet(ui, sorting_set, programs_set, hotkey_in_use.as_deref());
             }
             if settings_shown {
                 edited = settings_dialog(
@@ -1089,6 +1295,7 @@ impl Interface {
                     &mut hotkey_text,
                     hotkey_status.as_deref(),
                     update_status.as_deref(),
+                    &mut check_updates,
                 );
             }
             if let Some(typing) = typing.as_mut() {
@@ -1103,14 +1310,15 @@ impl Interface {
             if status.hovering {
                 drop_invitation(ui);
             }
-            // The table sits where the toasts do, so they are stacked above
-            // it rather than over it.
-            let mut lift = 0.0;
-            if let Some(compared) = status.compared.as_ref().filter(|_| status.recent.is_none()) {
-                pane_tags(ui, status, compared, toolbar_shown);
-                lift = difference_table(ui, status, compared);
+            if let Some(menu) = menu.filter(|_| status.recent.is_none()) {
+                let (pressed, asked) = context_menu(ui, status, &config.programs, menu);
+                action = action.or(pressed);
+                request = request.or(asked);
             }
-            toast_stack(ui, &toasts, lift);
+            // The strip sits where the toasts do, so they are stacked above it
+            // rather than over it.
+            let comparing = status.compared.is_some() && status.recent.is_none();
+            toast_stack(ui, &toasts, if comparing { STRIP_HEIGHT } else { 0.0 });
         });
         self.minimap_texture = minimap_texture;
         self.recent_textures = recent_textures;
@@ -1122,6 +1330,21 @@ impl Interface {
             self.recent_action = recent_action;
             self.owed_frame = true;
         }
+        // The same for what a menu asked: the frame that carried the click
+        // still shows the choice that was.
+        if request.is_some() {
+            self.request = request;
+            self.owed_frame = true;
+        }
+        if self.context_menu.is_some_and(|menu| !egui::Popup::is_id_open(&self.context, menu.id)) {
+            self.context_menu = None;
+        }
+        if keys_closed || passport_closed {
+            self.keys_shown &= !keys_closed;
+            self.passport_shown &= !passport_closed;
+            self.owed_frame = true;
+        }
+        self.check_updates |= check_updates;
         // What was typed is kept only while the dialog that holds it is up:
         // opened again, the box shows the setting rather than an old draft.
         self.hotkey_text = if self.settings_shown { hotkey_text } else { None };
@@ -1283,6 +1506,14 @@ impl Interface {
                     &compared.table,
                 ))
             )
+            // How the comparison is divided, and where the menu of the picture
+            // hangs from: neither moves anything else in the digest.
+            + &format!(
+                "|{:?}|{:?}|{:?}",
+                status.compared.as_ref().map(|compared| (compared.arrangement, compared.split, (compared.ratio * 1000.0) as i32)),
+                status.order,
+                self.context_menu,
+            )
             // The box itself, and every keystroke in it.
             + &format!("|{:?}", self.typing)
             // The filters and the following, which change what the status
@@ -1350,95 +1581,79 @@ impl Interface {
 /// whose contents move about as folders change is harder to aim at than one
 /// that is always the same shape.
 ///
-/// The buttons are written down in groups, in the order they read from left
-/// to right, and laid out from that list. Written as a chain of calls in the
-/// right-to-left layout the bar needs, the order on screen was the reverse of
-/// the order in the source inside every group, and a separator placed with
-/// `or_else` vanished on the frame a button was pressed — the bar shifted
-/// under the pointer at the moment it was used.
+/// The buttons are drawings, 30 points wide and touching, in groups with a line
+/// between them (ADR 0057). They were words up to v0.49, and words had run out
+/// of room: "Print" took the place of two buttons, and a window at 150% already
+/// hid the last groups behind the menu.
 ///
-/// **A narrow window puts the last groups behind `…`** (v0.46). Every group is
-/// measured before anything is drawn, and the ones that would not fit beside
-/// the mark and the name go into a menu, whole and from the end, so what stays
-/// on the bar still reads in the order it is written. The window's own
-/// controls never go: they are the way to the settings and to the list of
-/// keys, which is where a person who cannot find a button looks next. Before,
-/// the buttons simply ran on under the identity — at 1280 pixels and 150% the
-/// back button was already past the left edge — and three actions had no
-/// button at all because there was nowhere to put one.
-fn toolbar(ui: &mut egui::Ui, status: &Status, info_shown: bool, histogram_shown: bool, mark: &mut Option<egui::TextureHandle>) -> Option<Action> {
+/// The buttons are written down in groups, in the order they read from left
+/// to right, and laid out from that list.
+///
+/// **A narrow window puts the last groups behind a menu** (v0.46). The groups
+/// that would not fit beside the mark and the name go into it, whole and from
+/// the end, so what stays on the bar still reads in the order it is written.
+/// The window's own controls never go: they are the way to the settings and to
+/// the list of keys, which is where a person who cannot find a button looks
+/// next. In the menu every line has its name beside the drawing.
+fn toolbar(
+    ui: &mut egui::Ui,
+    status: &Status,
+    info_shown: bool,
+    histogram_shown: bool,
+    mark: &mut Option<egui::TextureHandle>,
+) -> (Option<Action>, Option<Request>) {
     let groups = toolbar_groups(status, info_shown, histogram_shown);
     load_mark(ui, mark);
 
-    egui::Panel::top("toolbar")
-        .frame(egui::Frame::new().fill(crate::theme::panel(ui)).inner_margin(egui::Margin::symmetric(8, 4)))
+    let pressed = egui::Panel::top("toolbar")
+        .exact_size(TOOLBAR_HEIGHT)
+        .frame(egui::Frame::new().fill(crate::theme::panel(ui)).inner_margin(egui::Margin::symmetric(8, 0)))
         .show(ui, |ui| {
-            // Measured with the widgets themselves, laid out where nothing can
-            // see or press them, so the room asked for is the room they take
-            // — an estimate from the font would drift from egui's padding the
-            // first time either changed.
-            let spacing = ui.spacing().item_spacing.x;
-            let widths: Vec<f32> = groups
-                .iter()
-                .map(|group| {
-                    width_of(ui, |ui| {
-                        for tool in group {
-                            draw_tool(ui, tool);
-                        }
-                    })
-                })
-                .collect();
-            let join = width_of(ui, separator) + 2.0 * spacing;
-            let more = width_of(ui, |ui| {
-                ui.add(egui::Button::new(MORE));
-            });
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let bar = ui.max_rect();
+            let widths: Vec<f32> = groups.iter().map(|group| group.width(ui)).collect();
             let home = width_of(ui, |ui| {
                 home_link(ui, mark);
             });
-            let room = ui.available_width() - home - spacing;
-            let kept = groups_that_fit(&widths, join, more, room);
+            let more = controls::ICON_BUTTON.x;
+            let kept = groups_that_fit(&widths, controls::DIVIDER, more, bar.width() - home - controls::DIVIDER);
             let (pinned, rest) = groups.split_last().expect("the toolbar has the window's own controls");
             let (shown, hidden) = rest.split_at(kept);
 
-            // The actions are laid out first, from the right, so they always
-            // get their room; the identity on the left takes what is left,
-            // and it is the trail that gives way on a narrow window.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Right to left, so everything is walked from its end: the
-                // window's controls are the rightmost, then the menu when
-                // there is one, then the groups that stayed, last first — and
-                // the last button in each group the rightmost within it.
-                let mut chosen = draw_group(ui, pinned);
-                if !hidden.is_empty() {
-                    separator(ui);
-                    chosen = chosen.or(overflow_menu(ui, hidden));
-                }
-                for group in shown.iter().rev() {
-                    separator(ui);
-                    // Every button is drawn whatever was pressed before it;
-                    // only the first press is kept.
-                    let pressed = draw_group(ui, group);
-                    chosen = chosen.or(pressed);
-                }
+            // The actions get their room, and the identity what is left of the
+            // bar: it is the trail that gives way on a narrow window.
+            let mut taken = widths[kept.min(rest.len())..].last().copied().unwrap_or_default();
+            taken += widths[..kept].iter().map(|width| width + controls::DIVIDER).sum::<f32>();
+            if !hidden.is_empty() {
+                taken += more + controls::DIVIDER;
+            }
+            let (left, right) = bar.split_left_right_at_x(bar.right() - taken);
+            let across = egui::Layout::left_to_right(egui::Align::Center);
 
-                let home = ui
-                    .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| identity(ui, status, mark))
-                    .inner;
-                chosen.or(home)
-            })
-            .inner
+            let mut place = ui.new_child(egui::UiBuilder::new().id_salt("identity").max_rect(left).layout(across));
+            let home = identity(&mut place, status, mark).map(Asked::Action);
+
+            let mut place = ui.new_child(egui::UiBuilder::new().id_salt("actions").max_rect(right).layout(across));
+            let ui = &mut place;
+            // Every button is drawn whatever was pressed before it; only the
+            // first press is kept.
+            let mut pressed = home;
+            for group in shown {
+                pressed = pressed.or(draw_group(ui, group));
+                controls::divider(ui);
+            }
+            if !hidden.is_empty() {
+                pressed = pressed.or(overflow_menu(ui, hidden));
+                controls::divider(ui);
+            }
+            pressed.or(draw_group(ui, pinned))
         })
-        .inner
-}
-
-/// One group's buttons, right to left, and the first of them pressed.
-fn draw_group(ui: &mut egui::Ui, group: &[Tool]) -> Option<Action> {
-    let mut chosen = None;
-    for tool in group.iter().rev() {
-        let pressed = draw_tool(ui, tool);
-        chosen = chosen.or(pressed);
+        .inner;
+    match pressed {
+        Some(Asked::Action(action)) => (Some(action), None),
+        Some(Asked::Request(request)) => (None, Some(request)),
+        None => (None, None),
     }
-    chosen
 }
 
 /// How wide `add` lays out, left to right, without anything of it being seen
@@ -1489,31 +1704,35 @@ fn groups_that_fit(widths: &[f32], join: f32, more: f32, room: f32) -> usize {
 }
 
 /// The button at the end of the bar holding the groups that did not fit, and
-/// the action chosen from its menu.
+/// what was chosen from its menu.
 ///
 /// The menu reads like the bar would have: the groups in their order,
-/// separated, each button with its key at the right, a state shown as on or
-/// off and a dead one greyed rather than left out.
-fn overflow_menu(ui: &mut egui::Ui, hidden: &[Vec<Tool>]) -> Option<Action> {
-    let button = ui
-        .add(egui::Button::new(MORE).selected(egui::Popup::is_id_open(ui.ctx(), overflow_id())))
-        .on_hover_text("The rest of the toolbar, which the window is too narrow to show");
+/// separated, each line with its drawing, its name and its key, a state shown
+/// as on or off and a dead one greyed rather than left out.
+fn overflow_menu(ui: &mut egui::Ui, hidden: &[Group]) -> Option<Asked> {
+    let open = egui::Popup::is_id_open(ui.ctx(), overflow_id());
+    let button = controls::icon_button(ui, Icon::More, MORE, true, Some(open));
+    let button = controls::tip(button, MORE, "");
     egui::Popup::menu(&button)
         .id(overflow_id())
+        .accessible_name(MORE)
+        .frame(controls::menu_frame(ui.ctx()))
         .show(|ui| {
+            ui.set_width(238.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
             let mut chosen = None;
             for (index, group) in hidden.iter().enumerate() {
                 if index > 0 {
-                    ui.separator();
+                    controls::rule(ui);
                 }
-                for tool in group {
-                    let item = egui::Button::new(tool.label).shortcut_text(key_of(tool.hint));
-                    let item = match tool.on {
-                        Some(on) => item.selected(on),
-                        None => item,
-                    };
-                    let pressed = ui.add_enabled(tool.enabled, item).on_hover_text(tool.hint).clicked();
-                    chosen = chosen.or(pressed.then_some(tool.action));
+                for tool in &group.tools {
+                    let line = Item::new(Mark::Icon(tool.icon), tool.label)
+                        .key(key_of(tool.hint))
+                        .enabled(tool.enabled)
+                        .on(tool.on == Some(true))
+                        .tight();
+                    let pressed = line.show(ui).clicked();
+                    chosen = chosen.or(pressed.then_some(tool.asks));
                 }
             }
             chosen
@@ -1529,52 +1748,113 @@ fn key_of(hint: &str) -> &str {
     hint.rsplit_once('(').and_then(|(_, tail)| tail.strip_suffix(')')).unwrap_or_default()
 }
 
+/// What a hint says without its key.
+fn words_of(hint: &str) -> &str {
+    match key_of(hint) {
+        "" => hint,
+        key => hint[..hint.len() - key.len() - 2].trim_end(),
+    }
+}
+
+/// What a button of the bar asks for when it is pressed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Asked {
+    Action(Action),
+    Request(Request),
+}
+
 /// One button of the toolbar, as data.
+#[derive(Clone, Copy)]
 struct Tool {
+    icon: Icon,
+    /// What the menu calls it, beside its drawing.
     label: &'static str,
     /// What it does, and its key in brackets at the end — which a test holds
-    /// against the key the button asks for.
+    /// against the key the button asks for. It is what the button is called to
+    /// a screen reader, and what is said under it when the pointer rests there.
     hint: &'static str,
     enabled: bool,
     /// Whether it is on, for a button that carries a state. `None` for one
     /// that only does something.
     on: Option<bool>,
-    action: Action,
-    /// Every label the button can wear, for one whose label changes with
-    /// what it shows. It keeps the width of the widest, so the bar does not
-    /// shift under the pointer as the label changes — and so whether a group
-    /// fits on the bar depends on the window and on nothing being shown.
-    wears: &'static [&'static str],
+    asks: Asked,
 }
 
-fn tool(label: &'static str, hint: &'static str, enabled: bool, action: Action) -> Tool {
+impl Tool {
+    /// What a screen reader calls the button: what it does, then its key.
+    fn name(&self) -> String {
+        match key_of(self.hint) {
+            "" => self.hint.to_string(),
+            key => format!("{} ({key})", words_of(self.hint)),
+        }
+    }
+}
+
+fn tool(icon: Icon, label: &'static str, hint: &'static str, enabled: bool, action: Action) -> Tool {
     Tool {
+        icon,
         label,
         hint,
         enabled,
         on: None,
-        action,
-        wears: &[],
+        asks: Asked::Action(action),
     }
 }
 
-fn state(label: &'static str, hint: &'static str, enabled: bool, on: bool, action: Action) -> Tool {
+fn state(icon: Icon, label: &'static str, hint: &'static str, enabled: bool, on: bool, action: Action) -> Tool {
     Tool {
-        label,
-        hint,
-        enabled,
         on: Some(on),
-        action,
-        wears: &[],
+        ..tool(icon, label, hint, enabled, action)
     }
 }
 
-/// What the backdrop button says while the viewer's own scene is behind the
-/// picture, which has no name of its own in the status line.
-const SCENE: &str = "scene";
+/// Buttons that belong together.
+struct Group {
+    tools: Vec<Tool>,
+    /// What the group is called when its buttons are one choice, of which one
+    /// is always taken. Drawn as a row in a frame rather than as buttons.
+    choice: Option<&'static str>,
+}
 
-/// Every label the backdrop button can wear.
-const BACKDROPS: [&str; 4] = [SCENE, "checker", "black", "white"];
+impl Group {
+    fn of(tools: Vec<Tool>) -> Self {
+        Self { tools, choice: None }
+    }
+
+    fn width(&self, ui: &egui::Ui) -> f32 {
+        match self.choice {
+            None => self.tools.len() as f32 * controls::ICON_BUTTON.x,
+            Some(_) => controls::faces_width(ui, &self.faces()),
+        }
+    }
+
+    fn faces(&self) -> Vec<Face<'_>> {
+        self.tools
+            .iter()
+            .map(|tool| Face {
+                icon: (tool.icon != Icon::Sort).then_some(tool.icon),
+                label: tool.label,
+                name: tool.hint,
+                on: tool.on == Some(true),
+            })
+            .collect()
+    }
+}
+
+/// One group's buttons, and what the first of them pressed asks for.
+fn draw_group(ui: &mut egui::Ui, group: &Group) -> Option<Asked> {
+    if let Some(name) = group.choice {
+        return controls::faces(ui, name, &group.faces()).map(|index| group.tools[index].asks);
+    }
+    let mut chosen = None;
+    for tool in &group.tools {
+        let button = controls::icon_button(ui, tool.icon, &tool.name(), tool.enabled, tool.on);
+        let pressed = button.clicked().then_some(tool.asks);
+        controls::tip(button, words_of(tool.hint), key_of(tool.hint));
+        chosen = chosen.or(pressed);
+    }
+    chosen
+}
 
 /// The toolbar's buttons, in groups, as they read from left to right.
 ///
@@ -1583,11 +1863,13 @@ const BACKDROPS: [&str; 4] = [SCENE, "checker", "black", "white"];
 /// panels that read the picture, then where else the picture can go, and the
 /// window's own controls at the end. A button is disabled rather than hidden
 /// when it would do nothing: a strip whose contents move about as folders
-/// change is harder to aim at than one that is always the same shape.
+/// change is harder to aim at than one that is always the same shape. The one
+/// group that comes and goes is the split of a comparison, which is a question
+/// only while there are two pictures side by side.
 ///
 /// The order is also the order the groups give way in on a narrow window:
 /// from the end, into the menu, all but the last.
-fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> Vec<Vec<Tool>> {
+fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> Vec<Group> {
     let alone = status.position.is_none_or(|(_, count)| count <= 1);
     let showing = status.size.is_some();
     let comparing = status.compared.as_ref().map(|compared| compared.layout);
@@ -1598,39 +1880,38 @@ fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> V
     let shuffled = status.slideshow.map(|show| show.shuffled);
     let can_show = shuffled.is_some() || (showing && !alone);
 
-    vec![
-        vec![
-            tool("◀", "Previous image  (←)", !alone, Action::Previous),
-            tool("▶", "Next image  (→)", !alone, Action::Next),
-        ],
-        vec![
-            tool("−", "Zoom out  (-)", showing, Action::ZoomOut),
-            tool("+", "Zoom in  (+)", showing, Action::ZoomIn),
-            tool("Fit", "Fit to window  (0)", showing, Action::Fit),
-            tool("1:1", "Actual size  (1)", showing, Action::Actual),
-        ],
-        vec![
-            tool("↺", "Turn anticlockwise  (Shift+R)", showing, Action::TurnLeft),
-            tool("↻", "Turn clockwise  (R)", showing, Action::TurnRight),
-        ],
-        vec![
-            Tool {
-                wears: &BACKDROPS,
-                ..state(
-                    status.backdrop.unwrap_or(SCENE),
-                    "What shows through transparency  (B)",
-                    true,
-                    status.backdrop.is_some(),
-                    Action::Backdrop,
-                )
-            },
-            state("Lock", "Hold the framing across a step  (L)", !alone, status.locked, Action::Lock),
-        ],
+    let mut groups = vec![
+        Group::of(vec![
+            tool(Icon::Previous, "Previous", "Previous image  (←)", !alone, Action::Previous),
+            tool(Icon::Next, "Next", "Next image  (→)", !alone, Action::Next),
+        ]),
+        Group::of(vec![
+            tool(Icon::ZoomOut, "Zoom out", "Zoom out  (-)", showing, Action::ZoomOut),
+            tool(Icon::ZoomIn, "Zoom in", "Zoom in  (+)", showing, Action::ZoomIn),
+            tool(Icon::Fit, "Fit", "Fit to window  (0)", showing, Action::Fit),
+            tool(Icon::Actual, "Actual size", "Actual size  (1)", showing, Action::Actual),
+        ]),
+        Group::of(vec![
+            tool(Icon::TurnLeft, "Turn left", "Turn anticlockwise  (Shift+R)", showing, Action::TurnLeft),
+            tool(Icon::TurnRight, "Turn right", "Turn clockwise  (R)", showing, Action::TurnRight),
+        ]),
+        Group::of(vec![
+            state(
+                Icon::Backdrop,
+                "Backdrop",
+                "What shows through transparency  (B)",
+                true,
+                status.backdrop.is_some(),
+                Action::Backdrop,
+            ),
+            state(Icon::Lock, "Lock", "Hold the framing across a step  (L)", !alone, status.locked, Action::Lock),
+        ]),
         // The cull, in the order the hand meets it: judge this one, judge it
         // the other way, look at what the judging produced — and put two
         // frames against each other when judging one alone is not enough.
-        vec![
+        Group::of(vec![
             state(
+                Icon::Keep,
                 "Keep",
                 "Keep this one; again to take the mark off  (P)",
                 showing,
@@ -1638,14 +1919,23 @@ fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> V
                 Action::Keep,
             ),
             state(
+                Icon::Reject,
                 "Reject",
                 "Reject this one; again to take the mark off  (X)",
                 showing,
                 status.mark == crate::cull::Mark::Reject,
                 Action::Reject,
             ),
-            state("Marked", "Walk only the pictures that are marked  (M)", !alone, status.marked, Action::Filter),
             state(
+                Icon::Marked,
+                "Marked",
+                "Walk only the pictures that are marked  (M)",
+                !alone,
+                status.marked,
+                Action::Filter,
+            ),
+            state(
+                Icon::SideBySide,
                 "Compare",
                 "Put the next one beside this one; again to stop  (V)",
                 can_compare,
@@ -1653,24 +1943,47 @@ fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> V
                 Action::Compare,
             ),
             state(
+                Icon::Blink,
                 "Blink",
                 "Blink the next one over this one; again to stop  (Shift+V)",
                 can_compare,
                 comparing == Some(Layout::Blink),
                 Action::Blink,
             ),
-        ],
+        ]),
         // From what the file says, through what it is made of, to one pixel.
-        vec![
-            state("Info", "What the file says about itself  (I)", showing, info_shown, Action::Info),
-            state("Tones", "What tones the picture is made of  (H)", showing, histogram_shown, Action::Histogram),
-            state("Clip", "Mark what the file clipped  (G)", showing, status.clipping, Action::Clipping),
-            state("Pick", "Read the colour under the pointer  (C)", showing, status.picking, Action::Pick),
-        ],
+        Group::of(vec![
+            state(Icon::Info, "Info", "What the file says about itself  (I)", showing, info_shown, Action::Info),
+            state(
+                Icon::Tones,
+                "Tones",
+                "What tones the picture is made of  (H)",
+                showing,
+                histogram_shown,
+                Action::Histogram,
+            ),
+            state(
+                Icon::Clipping,
+                "Clip",
+                "Mark what the file clipped  (G)",
+                showing,
+                status.clipping,
+                Action::Clipping,
+            ),
+            state(
+                Icon::Pick,
+                "Pick",
+                "Read the colour under the pointer  (C)",
+                showing,
+                status.picking,
+                Action::Pick,
+            ),
+        ]),
         // Where else the picture goes: one after another on this screen, on
         // the television, on paper.
-        vec![
+        Group::of(vec![
             state(
+                Icon::Slideshow,
                 "Show",
                 "A slideshow in the folder's order; again to stop  (S)",
                 can_show,
@@ -1678,6 +1991,7 @@ fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> V
                 Action::Slideshow,
             ),
             state(
+                Icon::Shuffle,
                 "Shuffle",
                 "A slideshow in a shuffled order; again to stop  (Shift+S)",
                 can_show,
@@ -1685,20 +1999,49 @@ fn toolbar_groups(status: &Status, info_shown: bool, histogram_shown: bool) -> V
                 Action::Shuffle,
             ),
             state(
+                Icon::Display,
                 "Display",
                 "The picture on another display, the next one, then off  (D)",
                 showing || status.presenting,
                 status.presenting,
                 Action::Display,
             ),
-            tool("Print", "Print the picture  (Ctrl+P)", showing, Action::Print),
-        ],
-        vec![
-            tool("⛶", "Full screen  (F11)", true, Action::FullScreen),
-            tool("⚙", "Settings  (,)", true, Action::Settings),
-            tool("?", "Keys  (?)", true, Action::Keys),
-        ],
-    ]
+            tool(Icon::Print, "Print", "Print the picture  (Ctrl+P)", showing, Action::Print),
+        ]),
+        Group::of(vec![
+            tool(Icon::FullScreen, "Full screen", "Full screen  (F11)", true, Action::FullScreen),
+            tool(Icon::Settings, "Settings", "Settings  (,)", true, Action::Settings),
+            tool(Icon::Keys, "Keys", "Keys  (?)", true, Action::Keys),
+        ]),
+    ];
+    if let Some(compared) = status.compared.as_ref().filter(|compared| compared.layout == Layout::Side) {
+        let split = |icon, label, hint, arrangement| Tool {
+            icon,
+            label,
+            hint,
+            enabled: true,
+            on: Some(compared.arrangement == arrangement),
+            asks: Asked::Request(Request::Arrange(arrangement)),
+        };
+        let cull = 5;
+        groups.insert(
+            cull,
+            Group {
+                tools: vec![
+                    split(Icon::SideBySide, "Side by side", "Split: vertical, side by side", Arrangement::Vertical),
+                    split(
+                        Icon::Stacked,
+                        "One above the other",
+                        "Split: horizontal, one above the other",
+                        Arrangement::Horizontal,
+                    ),
+                    split(Icon::Sort, "Auto", "Split: whichever way shows the pictures larger", Arrangement::Auto),
+                ],
+                choice: Some("Split"),
+            },
+        );
+    }
+    groups
 }
 
 /// How big the mark is drawn in the bar, in points.
@@ -1714,6 +2057,9 @@ const TRAIL_STEP: &str = "  ›  ";
 /// The least room the trail is drawn in, in points: the ellipsis, a step and
 /// the start of the file's name. Below it the trail is left out.
 const TRAIL_LEAST: f32 = 80.0;
+
+/// The room kept between the trail and the first button.
+const TRAIL_BESIDE: f32 = 12.0;
 
 /// Upload the mark the first time the bar is shown.
 fn load_mark(ui: &egui::Ui, mark: &mut Option<egui::TextureHandle>) {
@@ -1735,20 +2081,27 @@ fn load_mark(ui: &egui::Ui, mark: &mut Option<egui::TextureHandle>) {
 /// screen. A button of its own would have been one more on a bar that has no
 /// room left for one.
 fn home_link(ui: &mut egui::Ui, mark: &Option<egui::TextureHandle>) -> egui::Response {
-    ui.scope(|ui| {
-        if let Some(texture) = mark {
-            ui.add(egui::Image::new((texture.id(), egui::vec2(MARK_SIZE, MARK_SIZE))));
-        }
-        ui.label(egui::RichText::new("nitid").strong());
-    })
-    .response
-    .interact(egui::Sense::click())
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let home = ui
+        .scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if let Some(texture) = mark {
+                ui.add(egui::Image::new((texture.id(), egui::vec2(MARK_SIZE, MARK_SIZE))));
+            }
+            ui.add(egui::Label::new(egui::RichText::new("nitid").semibold()).selectable(false));
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    home.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{HOME} (O)")));
+    home
 }
+
+/// What the mark and the name open.
+const HOME: &str = "The pictures looked at lately";
 
 /// The left of the bar: the mark, the name, and the trail to the file.
 fn identity(ui: &mut egui::Ui, status: &Status, mark: &mut Option<egui::TextureHandle>) -> Option<Action> {
-    let home = home_link(ui, mark).on_hover_text("The pictures looked at lately  (O)");
+    let home = controls::tip(home_link(ui, mark), HOME, "O");
     let home = home.clicked().then_some(Action::Recent);
 
     let Some(path) = &status.path else {
@@ -1763,11 +2116,20 @@ fn identity(ui: &mut egui::Ui, status: &Status, mark: &mut Option<egui::TextureH
     // nothing, and a label given no room at all is not cut short but drawn
     // whole, under the buttons — which is what the first window narrow
     // enough to fill the bar showed (v0.46).
-    let spacing = ui.spacing().item_spacing.x;
-    if ui.available_width() - width_of(ui, separator) - spacing < TRAIL_LEAST {
+    if ui.available_width() - controls::DIVIDER - TRAIL_BESIDE < TRAIL_LEAST {
         return home;
     }
-    separator(ui);
+    controls::divider(ui);
+    // Clear of the first button, which is as much a target as the mark is.
+    // A place of its own rather than a width set on this one, which is measured
+    // from where the bar begins: with a little room the trail was laid out in
+    // less than none and drawn over the name.
+    let whole = ui.max_rect();
+    let room = egui::Rect::from_min_max(
+        egui::pos2(ui.cursor().left(), whole.top()),
+        egui::pos2(whole.right() - TRAIL_BESIDE, whole.bottom()),
+    );
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)));
 
     // Measured with the font the steps are drawn in, so what is dropped is
     // decided by what fits rather than by a count of characters.
@@ -1836,179 +2198,431 @@ fn fit_trail<'a>(steps: &'a [String], room: f32, measure: &dyn Fn(&str) -> f32) 
     &steps[first..]
 }
 
-/// One toolbar button, reporting what it asks for when pressed. A button that
-/// carries a state shows which one it is in.
-fn draw_tool(ui: &mut egui::Ui, tool: &Tool) -> Option<Action> {
-    let button = match tool.on {
-        Some(on) => egui::Button::new(tool.label).selected(on),
-        None => egui::Button::new(tool.label),
-    };
-    // As wide as the widest label it can wear, measured as a button of its
-    // own so the padding is egui's rather than a guess at it.
-    let widest = tool
-        .wears
-        .iter()
-        .map(|label| {
-            width_of(ui, |ui| {
-                ui.add(egui::Button::new(*label));
-            })
-        })
-        .fold(0.0, f32::max);
-    let button = button.min_size(egui::vec2(widest, 0.0));
-    ui.add_enabled(tool.enabled, button).on_hover_text(tool.hint).clicked().then_some(tool.action)
+/// Facts laid out in a row, each whole or not at all.
+///
+/// They are given in the order they matter in, and the first that does not fit
+/// ends the row: a later, shorter one standing in its place would make the line
+/// read differently at every width.
+struct Facts {
+    /// The room to leave for what comes after them.
+    keep: f32,
+    full: bool,
 }
 
+impl Facts {
+    fn leaving(keep: f32) -> Self {
+        Self { keep, full: false }
+    }
+
+    /// One more fact, after a separator.
+    fn add(&mut self, ui: &mut egui::Ui, fact: impl Fn(&mut egui::Ui)) {
+        let whole = |ui: &mut egui::Ui| {
+            separator(ui);
+            fact(ui);
+        };
+        if self.full || width_of(ui, whole) + self.keep > ui.available_width() {
+            self.full = true;
+            return;
+        }
+        whole(ui);
+    }
+}
+
+/// The least of a picture's name the status line keeps, however narrow the
+/// window: enough for the counter a camera ends it with.
+const NAME_KEPT: f32 = 96.0;
+
 /// The bar along the bottom: what this picture is.
-fn status_line(ui: &mut egui::Ui, status: &Status) -> Option<Action> {
-    let mut action = None;
+///
+/// Two things in it answer a click. The count opens the order the pictures go
+/// in, because "17 of 248" is where a person asks "seventeenth by what"; and the
+/// word about the colour opens the explanation of it.
+///
+/// A narrow window shows less of it, never one thing over another: the facts
+/// leave from the end of the line, then the name gives up its beginning.
+fn status_line(ui: &mut egui::Ui, status: &Status) -> (Option<Action>, Option<Request>) {
     egui::Panel::bottom("status")
-        .frame(egui::Frame::new().fill(crate::theme::panel(ui)).inner_margin(egui::Margin::symmetric(10, 5)))
+        .exact_size(STATUS_HEIGHT)
+        .frame(egui::Frame::new().fill(crate::theme::panel(ui)).inner_margin(egui::Margin::symmetric(12, 0)))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&status.name).strong());
+            crate::theme::over_photograph(ui);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let whole = ui.max_rect();
+            let centred = egui::Align::Center;
 
-                if let Some((position, count)) = status.position {
+            let count = status.position.map(|(position, count)| format!("{position} of {count}"));
+            let counted = count.as_deref().map_or(0.0, |count| {
+                width_of(ui, |ui| {
                     separator(ui);
-                    let counted = format!("{position} of {count}");
-                    // The filter says so beside the count it changed, rather
-                    // than somewhere else in the line: "2 of 5" reading
-                    // differently from the folder on disk is exactly the thing
-                    // that needs explaining, and the explanation belongs next
-                    // to it.
-                    let counted = ui.label(counted);
-                    if status.marked || status.pattern.is_some() {
-                        counted.on_hover_text("Not every picture in the folder is being walked: Ctrl+F names them, M keeps the marked ones");
-                    }
-                    if let Some(pattern) = &status.pattern {
-                        ui.label(egui::RichText::new(pattern).strong())
-                            .on_hover_text("Only the names matching this are walked  (Ctrl+F to change, an empty box for every name)");
-                    }
-                    if status.marked {
-                        ui.label(egui::RichText::new("marked only").strong())
-                            .on_hover_text("Only the marked pictures are being walked  (M)");
-                    }
-                }
-
-                // What this picture was judged to be worth. Nothing at all
-                // when nothing has been said about it.
-                if status.mark.is_marked() {
-                    separator(ui);
-                    ui.label(egui::RichText::new(status.mark.name()).strong())
-                        .on_hover_text("What this picture was marked as  (P keep, X reject, U to take it off)");
-                }
-
-                if let Some((width, height)) = status.size {
-                    separator(ui);
-                    ui.label(monospace(format!("{width}×{height}")));
-                }
-
-                if let Some(format) = status.format {
-                    separator(ui);
-                    ui.label(format.name());
-                }
-
-                if let Some(depth) = status.depth {
-                    separator(ui);
-                    ui.label(monospace(match depth {
-                        Depth::Eight => "8-bit",
-                        Depth::Sixteen => "16-bit",
-                    }));
-                }
-
-                if let Some(colour) = &status.colour {
-                    separator(ui);
-                    // The one thing in the status line that answers a click:
-                    // colour management is invisible when it works and
-                    // inexplicable when it does not, so the word describing it
-                    // is the handle for the explanation.
-                    let chip = ui
-                        .add(egui::Label::new(colour).sense(egui::Sense::click()))
-                        .on_hover_text("What is happening to this image's colour  (click)");
-                    if chip.clicked() {
-                        action = Some(Action::Passport);
-                    }
-                }
-
-                if status.hdr {
-                    separator(ui);
-                    ui.label(egui::RichText::new("HDR").strong());
-                }
-
-                // Only when it is not the viewer's own scene: the default
-                // needs no name, because it is what the viewer always is.
-                if let Some(backdrop) = status.backdrop {
-                    separator(ui);
-                    ui.label(backdrop).on_hover_text("What shows through a transparent pixel  (B)");
-                }
-
-                if let Some((frame, count, paused)) = status.frame {
-                    separator(ui);
-                    ui.label(monospace(format!("frame {frame}/{count}")));
-                    if paused {
-                        separator(ui);
-                        ui.label("paused");
-                    }
-                }
-
-                // Zoom sits at the right-hand end, where it does not move when
-                // the file name changes length.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(monospace(format!("{:.0}%", status.scale * 100.0)));
-                    // A show changes what the window does by itself, so it
-                    // says so — and what pace it is going at, which is the
-                    // one thing about it a person adjusts.
-                    if let Some(show) = status.slideshow {
-                        separator(ui);
-                        let pace = crate::slideshow::interval_text(show.interval);
-                        let word = match (show.paused, show.shuffled) {
-                            (true, _) => "slideshow paused".to_string(),
-                            (false, false) => format!("slideshow · {pace}"),
-                            (false, true) => format!("shuffled · {pace}"),
-                        };
-                        ui.label(egui::RichText::new(word).strong())
-                            .on_hover_text("A slideshow  (Space pauses, ↑ ↓ change the pace, Esc stops)");
-                    }
-                    if status.presenting {
-                        separator(ui);
-                        ui.label(egui::RichText::new("on the other display").strong())
-                            .on_hover_text("The picture is on another display too  (D for the next one or to stop)");
-                    }
-                    // The window changes pictures by itself while following,
-                    // so it says so where the other self-moving modes do.
-                    if status.following {
-                        separator(ui);
-                        ui.label(egui::RichText::new("following").strong())
-                            .on_hover_text("The newest picture comes up as it arrives in the folder  (N to stop)");
-                    }
-                    // A comparison changes what the arrow keys and the zoom
-                    // do, so it says so where the zoom is read.
-                    if let Some(compared) = &status.compared {
-                        separator(ui);
-                        let (word, hint) = match compared.layout {
-                            Layout::Side => ("side by side", "Comparing with the pinned picture  (V to stop, Enter to pin this one)"),
-                            Layout::Blink => ("blinking", "Blinking against the pinned picture  (Shift+V to stop, Enter to pin this one)"),
-                        };
-                        ui.label(egui::RichText::new(word).strong()).on_hover_text(hint);
-                    }
-                    // Beside the zoom, because that is what it holds.
-                    if status.locked {
-                        separator(ui);
-                        ui.label(egui::RichText::new("locked").strong())
-                            .on_hover_text("The framing is held across a step to the next image  (L)");
-                    }
-                    if status.fit != FitMode::Free {
-                        separator(ui);
-                        ui.label(match status.fit {
-                            FitMode::Fit => "fit",
-                            FitMode::Actual => "actual",
-                            FitMode::Free => "",
-                        });
-                    }
-                });
+                    controls::quiet_button(ui, count, Icon::Sort, "", false);
+                })
             });
-        });
 
-    action
+            // The zoom sits at the right-hand end, where it does not move when
+            // the file name changes length.
+            let mut end = ui.new_child(egui::UiBuilder::new().max_rect(whole).layout(egui::Layout::right_to_left(centred)));
+            how_it_is_shown(&mut end, status, Facts::leaving(NAME_KEPT + counted + 16.0));
+
+            let left = egui::Rect::from_min_max(whole.min, egui::pos2(end.min_rect().left() - 12.0, whole.bottom()));
+            let mut start = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(centred)));
+            what_it_is(&mut start, status, count.as_deref(), counted)
+        })
+        .inner
+}
+
+/// The start of the status line: the picture's name, its place among the
+/// others, and what is known about the file.
+fn what_it_is(ui: &mut egui::Ui, status: &Status, count: Option<&str>, counted: f32) -> (Option<Action>, Option<Request>) {
+    let action = std::cell::Cell::new(None);
+    let mut request = None;
+
+    let font = egui::FontId::new(egui::TextStyle::Body.resolve(ui.style()).size, crate::theme::strong_family());
+    let painter = ui.painter().clone();
+    let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), crate::theme::CLEAR).size().x;
+    let name = fit_tail(&status.name, ui.available_width() - counted - 8.0, &measure);
+    let cut = name != status.name;
+    let name = ui.label(egui::RichText::new(name).semibold());
+    if cut {
+        name.on_hover_text(&status.name);
+    }
+
+    if let Some(count) = count {
+        separator(ui);
+        let open = egui::Popup::is_id_open(ui.ctx(), sort_id());
+        let button = controls::quiet_button(ui, count, Icon::Sort, &format!("{count}. Sort order (A)"), open);
+        let button = controls::tip(button, "Sort order", "A");
+        request = sort_popover(&button, status.order);
+    }
+
+    let mut facts = Facts::leaving(0.0);
+    if status.position.is_some() {
+        // The filter says so beside the count it changed, rather than
+        // somewhere else in the line: "2 of 5" reading differently from the
+        // folder on disk is exactly the thing that needs explaining, and the
+        // explanation belongs next to it.
+        if let Some(pattern) = &status.pattern {
+            facts.add(ui, |ui| {
+                ui.label(egui::RichText::new(pattern).semibold())
+                    .on_hover_text("Only the names matching this are walked  (Ctrl+F to change, an empty box for every name)");
+            });
+        }
+        if status.marked {
+            facts.add(ui, |ui| {
+                ui.label(egui::RichText::new("marked only").semibold())
+                    .on_hover_text("Only the marked pictures are being walked  (M)");
+            });
+        }
+    }
+
+    // What this picture was judged to be worth. Nothing at all when nothing
+    // has been said about it.
+    if status.mark.is_marked() {
+        facts.add(ui, |ui| {
+            ui.label(egui::RichText::new(status.mark.name()).semibold())
+                .on_hover_text("What this picture was marked as  (P keep, X reject, U to take it off)");
+        });
+    }
+
+    if let Some((width, height)) = status.size {
+        facts.add(ui, |ui| {
+            ui.label(monospace(format!("{width}×{height}")));
+        });
+    }
+
+    if let Some(format) = status.format {
+        facts.add(ui, |ui| {
+            ui.label(format.name());
+        });
+    }
+
+    if let Some(depth) = status.depth {
+        facts.add(ui, |ui| {
+            ui.label(monospace(match depth {
+                Depth::Eight => "8-bit",
+                Depth::Sixteen => "16-bit",
+            }));
+        });
+    }
+
+    if let Some(colour) = &status.colour {
+        // Colour management is invisible when it works and inexplicable when
+        // it does not, so the word describing it is the handle for the
+        // explanation.
+        facts.add(ui, |ui| {
+            let chip = controls::chip(ui, colour, "What is happening to this image's colour (K)");
+            let chip = controls::tip(chip, "What is happening to this image's colour", "K");
+            if chip.clicked() {
+                action.set(Some(Action::Passport));
+            }
+        });
+    }
+
+    if status.hdr {
+        facts.add(ui, |ui| {
+            ui.label(egui::RichText::new("HDR").semibold());
+        });
+    }
+
+    // Only when it is not the viewer's own scene: the default needs no name,
+    // because it is what the viewer always is.
+    if let Some(backdrop) = status.backdrop {
+        facts.add(ui, |ui| {
+            ui.label(backdrop).on_hover_text("What shows through a transparent pixel  (B)");
+        });
+    }
+
+    if let Some((frame, count, paused)) = status.frame {
+        facts.add(ui, |ui| {
+            ui.label(monospace(format!("frame {frame}/{count}")));
+        });
+        if paused {
+            facts.add(ui, |ui| {
+                ui.label("paused");
+            });
+        }
+    }
+
+    (action.get(), request)
+}
+
+/// The end of the status line, from the right: the zoom, and every mode that
+/// changes what the window does.
+fn how_it_is_shown(ui: &mut egui::Ui, status: &Status, mut facts: Facts) {
+    ui.label(monospace(format!("{:.0}%", status.scale * 100.0)));
+    // A show changes what the window does by itself, so it says so — and what
+    // pace it is going at, which is the one thing about it a person adjusts.
+    if let Some(show) = status.slideshow {
+        let pace = crate::slideshow::interval_text(show.interval);
+        let word = match (show.paused, show.shuffled) {
+            (true, _) => "slideshow paused".to_string(),
+            (false, false) => format!("slideshow · {pace}"),
+            (false, true) => format!("shuffled · {pace}"),
+        };
+        facts.add(ui, |ui| {
+            ui.label(egui::RichText::new(&word).semibold())
+                .on_hover_text("A slideshow  (Space pauses, ↑ ↓ change the pace, Esc stops)");
+        });
+    }
+    if status.presenting {
+        facts.add(ui, |ui| {
+            ui.label(egui::RichText::new("on the other display").semibold())
+                .on_hover_text("The picture is on another display too  (D for the next one or to stop)");
+        });
+    }
+    // The window changes pictures by itself while following, so it says so
+    // where the other self-moving modes do.
+    if status.following {
+        facts.add(ui, |ui| {
+            ui.label(egui::RichText::new("following").semibold())
+                .on_hover_text("The newest picture comes up as it arrives in the folder  (N to stop)");
+        });
+    }
+    // A comparison changes what the arrow keys and the zoom do, so it says so
+    // where the zoom is read.
+    if let Some(compared) = &status.compared {
+        let (word, hint) = match compared.layout {
+            Layout::Side => ("side by side", "Comparing with the pinned picture  (V to stop, Enter to pin this one)"),
+            Layout::Blink => ("blinking", "Blinking against the pinned picture  (Shift+V to stop, Enter to pin this one)"),
+        };
+        facts.add(ui, |ui| {
+            ui.label(egui::RichText::new(word).semibold()).on_hover_text(hint);
+        });
+    }
+    // Beside the zoom, because that is what it holds.
+    if status.locked {
+        facts.add(ui, |ui| {
+            ui.label(egui::RichText::new("locked").semibold())
+                .on_hover_text("The framing is held across a step to the next image  (L)");
+        });
+    }
+    let fit = match status.fit {
+        FitMode::Fit => "fit",
+        FitMode::Actual => "actual",
+        FitMode::Free => return,
+    };
+    facts.add(ui, |ui| {
+        ui.label(fit);
+    });
+}
+
+/// The order the pictures go in, in a box over the count that opened it.
+///
+/// It stays while choices are made in it: "by date, no, the other way round" is
+/// one thought, and the picture's place in the count moves as it is had.
+fn sort_popover(button: &egui::Response, order: Option<Order>) -> Option<Request> {
+    let frame = controls::floating(&button.ctx, crate::theme::dowel::radius::LG, egui::Margin::same(10));
+    egui::Popup::from_toggle_button_response(button)
+        .id(sort_id())
+        .accessible_name("Sort order")
+        .align(egui::RectAlign::TOP_START)
+        .gap(10.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(frame)
+        .show(|ui| {
+            ui.set_width(266.0);
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Sort order").semibold());
+                controls::key(ui, "A");
+            });
+            ui.add_space(6.0);
+
+            let mut chosen = None;
+            for key in SortKey::ALL {
+                let on = order.is_some_and(|order| order.key == key);
+                // What a choice puts first, said before it is made: "size"
+                // alone does not tell whether the folder opens on the largest.
+                let would = order.filter(|_| on).unwrap_or(Order::by(key));
+                if Item::new(Mark::Choice(on), key.label()).note(would.first()).show(ui).clicked() && !on {
+                    chosen = Some(would);
+                }
+            }
+            controls::rule(ui);
+            let mut descending = order.map(|order| order.descending);
+            let ways = [
+                (Some(false), Some(Icon::Ascending), "Ascending"),
+                (Some(true), Some(Icon::Descending), "Descending"),
+            ];
+            if controls::segments(ui, "Direction", &mut descending, &ways, true)
+                && let Some(descending) = descending
+            {
+                chosen = Some(Order {
+                    descending,
+                    ..order.unwrap_or_default()
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                controls::key(ui, "A");
+                ui.label(egui::RichText::new("next order,").small().color(crate::theme::palette(ui).dim));
+                controls::key(ui, "Shift+A");
+                ui.label(egui::RichText::new("reverse").small().color(crate::theme::palette(ui).dim));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                controls::hint(ui, "One order for all folders.");
+            });
+            chosen.map(Request::Sort)
+        })
+        .and_then(|shown| shown.inner)
+}
+
+/// The menu of the picture: what can be done with the file, where the pointer
+/// already is.
+///
+/// Everything in it has a key, and says it. The menu is the way to find a key
+/// out, and the way to do the thing for somebody whose hand is on the mouse.
+fn context_menu(ui: &mut egui::Ui, status: &Status, programs: &Programs, menu: ContextMenu) -> (Option<Action>, Option<Request>) {
+    let several = status.position.is_some();
+    let shown = egui::Popup::new(menu.id, ui.ctx().clone(), menu.at, ui.layer_id())
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .open_memory(None)
+        .accessible_name("Picture")
+        .frame(controls::menu_frame(ui.ctx()))
+        .show(|ui| {
+            ui.set_width(258.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut action = None;
+            let mut request = None;
+            let mut ask = |pressed: bool, wanted: Request| {
+                if pressed {
+                    request = Some(wanted);
+                }
+            };
+
+            let line = Item::new(Mark::Icon(Icon::OpenWith), "Open with").enabled(status.filed).opens().show(ui);
+            if let Some(asked) = submenu(ui, &line, 240.0, |ui| open_with(ui, programs)) {
+                ask(true, asked);
+            }
+            let line = Item::new(Mark::Icon(Icon::Folder), "Show in Explorer").enabled(status.filed);
+            ask(line.show(ui).clicked(), Request::ShowInExplorer);
+            let line = Item::new(Mark::Icon(Icon::Picture), "Copy image").key("Ctrl+C").enabled(status.size.is_some());
+            ask(line.show(ui).clicked(), Request::CopyPicture);
+            let line = Item::new(Mark::Icon(Icon::CopyPath), "Copy as path").key("Ctrl+Shift+C").enabled(status.filed);
+            ask(line.show(ui).clicked(), Request::CopyPath);
+            controls::rule(ui);
+
+            let line = Item::new(Mark::Icon(Icon::Sort), "Sort order").key("A").enabled(several).opens().show(ui);
+            if let Some(asked) = submenu(ui, &line, 188.0, |ui| sort_lines(ui, status.order)) {
+                ask(true, asked);
+            }
+            let comparing = status.compared.as_ref().is_some_and(|compared| compared.layout == Layout::Side);
+            let line = Item::new(Mark::Icon(Icon::SideBySide), "Compare with next")
+                .key("V")
+                .enabled(several || comparing)
+                .on(comparing);
+            if line.show(ui).clicked() {
+                action = Some(Action::Compare);
+            }
+            let line = Item::new(Mark::Icon(Icon::Display), "Set as desktop picture").key("W").enabled(status.filed);
+            ask(line.show(ui).clicked(), Request::Wallpaper);
+            controls::rule(ui);
+
+            let line = Item::new(Mark::Icon(Icon::Delete), "Delete").key("Del").enabled(status.filed);
+            ask(line.show(ui).clicked(), Request::Delete);
+            (action, request)
+        });
+    shown.map_or((None, None), |shown| shown.inner)
+}
+
+/// A menu beside the line of another that opens it, and what was chosen there.
+fn submenu(ui: &egui::Ui, line: &egui::Response, width: f32, content: impl FnOnce(&mut egui::Ui) -> Option<Request>) -> Option<Request> {
+    egui::containers::menu::SubMenu::new()
+        .show(ui, line, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            content(ui)
+        })
+        .and_then(|shown| shown.inner)
+}
+
+/// The programs a picture can be handed to: the one that edits it, the ones
+/// with a key of their own, and whatever Windows offers.
+fn open_with(ui: &mut egui::Ui, programs: &Programs) -> Option<Request> {
+    let mut chosen = None;
+    let named = |program: &std::path::Path| program.file_stem().map(|name| name.to_string_lossy().into_owned());
+    let editor = named(&programs.editor).unwrap_or_else(|| "The program that edits it".to_string());
+    if Item::new(Mark::Icon(Icon::OpenWith), &editor).key("E").show(ui).clicked() {
+        chosen = Some(Request::Edit);
+    }
+    for (index, program) in programs.commands.iter().enumerate() {
+        let Some(name) = named(program) else { continue };
+        let key = format!("Alt+{}", index + 1);
+        if Item::new(Mark::Icon(Icon::OpenWith), &name).key(&key).show(ui).clicked() {
+            chosen = Some(Request::Program(index + 1));
+        }
+    }
+    controls::rule(ui);
+    if Item::new(Mark::Icon(Icon::More), "Choose a program…").show(ui).clicked() {
+        chosen = Some(Request::ChooseProgram);
+    }
+    chosen
+}
+
+/// The orders, as lines of a menu.
+fn sort_lines(ui: &mut egui::Ui, order: Option<Order>) -> Option<Request> {
+    let mut chosen = None;
+    for key in SortKey::ALL {
+        let on = order.is_some_and(|order| order.key == key);
+        if Item::new(Mark::Choice(on), key.label()).show(ui).clicked() && !on {
+            chosen = Some(Order::by(key));
+        }
+    }
+    controls::rule(ui);
+    for (descending, label) in [(false, "Ascending"), (true, "Descending")] {
+        let on = order.is_some_and(|order| order.descending == descending);
+        if Item::new(Mark::Choice(on), label).show(ui).clicked() && !on {
+            chosen = Some(Order {
+                descending,
+                ..order.unwrap_or_default()
+            });
+        }
+    }
+    chosen.map(Request::Sort)
 }
 
 /// What the file says about itself, down the right-hand edge.
@@ -2027,8 +2641,9 @@ fn info_panel(ui: &mut egui::Ui, status: &Status) {
         .resizable(false)
         .frame(egui::Frame::new().fill(crate::theme::panel(ui)).inner_margin(egui::Margin::symmetric(12, 10)))
         .show(ui, |ui| {
+            crate::theme::over_photograph(ui);
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label(egui::RichText::new("Info").strong());
+                ui.label(egui::RichText::new("Info").semibold());
                 ui.add_space(6.0);
 
                 // What the viewer knows without asking the file. Always
@@ -2066,7 +2681,7 @@ fn info_panel(ui: &mut egui::Ui, status: &Status) {
                 let camera = status.metadata.camera();
                 if !camera.is_empty() {
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new("Camera").strong());
+                    ui.label(egui::RichText::new("Camera").semibold());
                     ui.add_space(4.0);
                     for entry in &camera {
                         row(ui, entry.label, &entry.value, entry.label != "Lens");
@@ -2075,7 +2690,7 @@ fn info_panel(ui: &mut egui::Ui, status: &Status) {
 
                 if let Some(place) = status.metadata.location {
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new("Place").strong());
+                    ui.label(egui::RichText::new("Place").semibold());
                     ui.add_space(4.0);
                     row(ui, "Coordinates", &place.as_text(), true);
                 }
@@ -2199,19 +2814,20 @@ fn histogram_panel(ui: &mut egui::Ui, status: &Status) {
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .corner_radius(crate::theme::PANEL_RADIUS)
                 .show(ui, |ui| {
+                    crate::theme::over_photograph(ui);
                     ui.set_width(HISTOGRAM_WIDTH);
                     match &status.histogram {
                         Some(histogram) if !histogram.is_empty() => plot_histogram(ui, histogram),
                         // Counted, and there was nothing to count.
                         Some(_) => {
-                            ui.label(egui::RichText::new("Tones").strong());
+                            ui.label(egui::RichText::new("Tones").semibold());
                             ui.label(egui::RichText::new("nothing but transparency").weak());
                         }
                         // The count is on its way. Said rather than shown as
                         // empty axes, which would read as a picture with no
                         // tones in it.
                         None => {
-                            ui.label(egui::RichText::new("Tones").strong());
+                            ui.label(egui::RichText::new("Tones").semibold());
                             ui.label(egui::RichText::new("counting…").weak());
                         }
                     }
@@ -2229,7 +2845,7 @@ fn histogram_panel(ui: &mut egui::Ui, status: &Status) {
 /// the top in outline: it is the curve an exposure is judged by, and it has to
 /// stay readable through whatever the channels are doing underneath.
 fn plot_histogram(ui: &mut egui::Ui, histogram: &Histogram) {
-    let (response, painter) = ui.allocate_painter(egui::vec2(BUCKETS as f32, HISTOGRAM_HEIGHT), egui::Sense::hover());
+    let (response, painter) = ui.allocate_painter(egui::vec2(ui.available_width(), HISTOGRAM_HEIGHT), egui::Sense::hover());
     let rect = response.rect;
 
     // One scale for all four curves: drawn against their own maxima, a flat
@@ -2317,11 +2933,12 @@ fn eyedropper_panel(ui: &mut egui::Ui, status: &Status, units: Units, magnifier:
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .corner_radius(crate::theme::PANEL_RADIUS)
                 .show(ui, |ui| {
+                    crate::theme::over_photograph(ui);
                     ui.set_width(EYEDROPPER_WIDTH);
                     let Some(reading) = status.reading else {
                         // Off the picture: said rather than shown as a blank
                         // swatch, which would read as "black".
-                        ui.label(egui::RichText::new("Colour").strong());
+                        ui.label(egui::RichText::new("Colour").semibold());
                         ui.label(egui::RichText::new("point at the picture").weak());
                         return;
                     };
@@ -2333,7 +2950,7 @@ fn eyedropper_panel(ui: &mut egui::Ui, status: &Status, units: Units, magnifier:
                         // answered by the cells around it.
                         neighbourhood(ui, &reading.around);
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(reading.hex()).strong().monospace());
+                        ui.label(egui::RichText::new(reading.hex()).monospace().semibold());
                     } else {
                         ui.horizontal(|ui| {
                             // The colour itself, as the display shows it — a
@@ -2345,7 +2962,7 @@ fn eyedropper_panel(ui: &mut egui::Ui, status: &Status, units: Units, magnifier:
                                 crate::theme::corner(crate::theme::dowel::radius::XS),
                                 crate::theme::pixel(reading.display),
                             );
-                            ui.label(egui::RichText::new(reading.hex()).strong().monospace());
+                            ui.label(egui::RichText::new(reading.hex()).monospace().semibold());
                         });
                     }
 
@@ -2606,30 +3223,46 @@ pub enum Saved {
     Cancelled,
 }
 
+/// The room between one thing a dialog asks and the next.
+const BLOCK: f32 = 12.0;
+
+/// The inside of a dialog that asks one thing.
+fn body<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 14)).show(ui, add).inner
+}
+
+/// What a control below it is about.
+fn dim(ui: &mut egui::Ui, words: &str) {
+    ui.label(egui::RichText::new(words).color(crate::theme::palette(ui).dim));
+}
+
+/// The two answers to a dialog, and the keys that give them: `true` for the one
+/// that does it, `false` for the one that does not.
+fn answers(ui: &mut egui::Ui, does: &str, keys: &str) -> Option<bool> {
+    ui.horizontal(|ui| {
+        let mut answer = None;
+        if controls::button(ui, does).clicked() {
+            answer = Some(true);
+        }
+        if controls::button(ui, "Cancel").clicked() {
+            answer = Some(false);
+        }
+        controls::hint(ui, keys);
+        answer
+    })
+    .inner
+}
+
 /// The save box: choose a format and a colour, and say what each costs.
 ///
 /// Everything it can lose is stated here rather than reported afterwards. A
 /// file that has already been written is a poor place to learn that its
 /// highlights are gone.
 fn save_box(ui: &mut egui::Ui, saving: &mut Saving, focused: &mut bool) -> Option<Saved> {
-    let mut outcome = None;
-
-    egui::Window::new("Save as")
-        .collapsible(false)
-        .resizable(false)
-        // As the rename box and the settings dialog: a viewer that lays out
-        // only on demand cannot animate, so a faded window stalls half-drawn.
-        .fade_in(false)
-        .fade_out(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ui.ctx(), |ui| {
-            ui.set_min_width(380.0);
-
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut saving.stem)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("a name for the new file"),
-            );
+    let (closed, outcome) = controls::dialog(ui, "save", "Save as", "Close without saving (Esc)", 440.0, Over::Everything, |ui| {
+        body(ui, |ui| {
+            let mut outcome = None;
+            let field = ui.add(controls::field(&mut saving.stem, "a name for the new file").desired_width(f32::INFINITY));
             if !*focused {
                 field.request_focus();
                 *focused = true;
@@ -2642,33 +3275,26 @@ fn save_box(ui: &mut egui::Ui, saving: &mut Saving, focused: &mut bool) -> Optio
                 select_range(ui, field.id, 0, end);
             }
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label("Format");
-                for target in crate::export::Target::ALL {
-                    ui.selectable_value(&mut saving.target, *target, target.label());
-                }
-                ui.label(egui::RichText::new(format!(".{}", saving.target.extension())).weak());
-            });
+            ui.add_space(BLOCK);
+            let targets: Vec<_> = crate::export::Target::ALL.iter().map(|target| (*target, target.label())).collect();
+            choice(ui, "Format", &mut saving.target, &targets);
+            controls::hint(ui, &format!("The name ends in .{}", saving.target.extension()));
 
             if saving.target.is_lossy() {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("Quality");
-                    ui.add(egui::Slider::new(&mut saving.quality, 1..=100));
-                });
+                ui.add_space(BLOCK);
+                dim(ui, "Quality");
+                controls::slider(ui, egui::Slider::new(&mut saving.quality, 1..=100));
             }
 
-            ui.add_space(4.0);
-            ui.checkbox(&mut saving.bake, "Bake the colour into sRGB");
-            ui.label(
-                egui::RichText::new(if saving.bake {
+            ui.add_space(BLOCK);
+            controls::check(ui, &mut saving.bake, "Bake the colour into sRGB");
+            controls::hint_under(
+                ui,
+                if saving.bake {
                     "The colour you see is written into the numbers. For anywhere that ignores a profile."
                 } else {
                     "The file's own numbers, with its profile alongside. Nothing is converted."
-                })
-                .weak()
-                .small(),
+                },
             );
 
             // What this choice costs, in the export module's own words: the
@@ -2677,20 +3303,16 @@ fn save_box(ui: &mut egui::Ui, saving: &mut Saving, focused: &mut bool) -> Optio
             if !saving.losses.is_empty() {
                 ui.add_space(6.0);
                 for loss in &saving.losses {
-                    ui.label(egui::RichText::new(loss).weak().small());
+                    controls::hint(ui, loss);
                 }
             }
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    outcome = Some(saving.committed());
-                }
-                if ui.button("Cancel").clicked() {
-                    outcome = Some(Saved::Cancelled);
-                }
-                ui.label(egui::RichText::new("Enter to save, Esc to cancel").weak().small());
-            });
+            ui.add_space(BLOCK);
+            match answers(ui, "Save", "Enter to save, Esc to cancel") {
+                Some(true) => outcome = Some(saving.committed()),
+                Some(false) => outcome = Some(Saved::Cancelled),
+                None => {}
+            }
 
             if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 outcome = Some(saving.committed());
@@ -2698,7 +3320,10 @@ fn save_box(ui: &mut egui::Ui, saving: &mut Saving, focused: &mut bool) -> Optio
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 outcome = Some(Saved::Cancelled);
             }
-        });
+            outcome
+        })
+    });
+    let outcome = if closed { Some(Saved::Cancelled) } else { outcome };
 
     // An empty name is not a save, the same way an empty one is not a rename.
     match outcome {
@@ -2781,81 +3406,62 @@ pub enum Cleaned {
 /// the pixels first, and when that cannot be done without an encoder it says so
 /// instead of silently doing one or the other.
 fn clean_box(ui: &mut egui::Ui, cleaning: &mut Cleaning) -> Option<Cleaned> {
-    let mut outcome = None;
-
-    egui::Window::new("Save a clean copy")
-        .collapsible(false)
-        .resizable(false)
-        // As the other boxes: a viewer that lays out only on demand cannot
-        // animate, so a faded window stalls half-drawn.
-        .fade_in(false)
-        .fade_out(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ui.ctx(), |ui| {
-            ui.set_min_width(400.0);
-
-            ui.label(egui::RichText::new(&cleaning.name).strong());
-            ui.add_space(6.0);
+    let title = "Save a clean copy";
+    let (closed, outcome) = controls::dialog(ui, "clean", title, "Close without saving (Esc)", 460.0, Over::Everything, |ui| {
+        body(ui, |ui| {
+            ui.label(egui::RichText::new(&cleaning.name).semibold());
+            ui.add_space(4.0);
 
             // What is there, named. The one line a person reads to decide.
             ui.label(format!("Carries: {}", cleaning.found.describe()));
-            ui.label(
-                egui::RichText::new("The picture itself is copied across untouched — no encoder runs, so nothing is re-compressed.")
-                    .weak()
-                    .small(),
+            controls::hint(
+                ui,
+                "The picture itself is copied across untouched — no encoder runs, so nothing is re-compressed.",
             );
 
-            ui.add_space(8.0);
-            ui.checkbox(
-                &mut cleaning.bake_turn,
-                match cleaning.turn.as_deref() {
-                    Some(turn) => format!("Turn the pixels {turn}, so the orientation can go"),
-                    None => "Turn the pixels (this one is already upright)".to_string(),
-                },
-            );
+            ui.add_space(BLOCK);
+            let turn = match cleaning.turn.as_deref() {
+                Some(turn) => format!("Turn the pixels {turn}, so the orientation can go"),
+                None => "Turn the pixels (this one is already upright)".to_string(),
+            };
+            controls::check(ui, &mut cleaning.bake_turn, &turn);
             if cleaning.turn.is_some() {
-                ui.label(
-                    egui::RichText::new(if cleaning.bakeable {
+                controls::hint_under(
+                    ui,
+                    if cleaning.bakeable {
                         "Done by moving the compression's own coefficients: the picture is not decoded, and nothing is re-compressed."
                     } else {
                         "This file's pixels cannot be turned without re-compressing them, so the orientation tag is kept instead. Everything else still goes."
-                    })
-                    .weak()
-                    .small(),
+                    },
                 );
             }
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             let mut strip_profile = cleaning.keep == crate::scrub::Keep::Nothing;
-            ui.checkbox(&mut strip_profile, "Take the colour profile too");
+            controls::check(ui, &mut strip_profile, "Take the colour profile too");
             cleaning.keep = if strip_profile {
                 crate::scrub::Keep::Nothing
             } else {
                 crate::scrub::Keep::Profile
             };
-            ui.label(
-                egui::RichText::new(if strip_profile {
-                    "The file will state nothing about its colour, and whoever opens it will read the numbers as sRGB.                      Right only if that is what they are."
+            controls::hint_under(
+                ui,
+                if strip_profile {
+                    "The file will state nothing about its colour, and whoever opens it will read the numbers as sRGB. Right only if that is what they are."
                 } else {
                     "Kept. A profile says nothing about you, the camera or the place — and a picture without one is not anonymous, it is wrong."
-                })
-                .weak()
-                .small(),
+                },
             );
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save a copy").clicked() {
-                    outcome = Some(Cleaned::Copy {
-                        keep: cleaning.keep,
-                        bake_turn: cleaning.bake_turn,
-                    });
-                }
-                if ui.button("Cancel").clicked() {
-                    outcome = Some(Cleaned::Cancelled);
-                }
-                ui.label(egui::RichText::new("Enter to save, Esc to cancel").weak().small());
-            });
-
+            ui.add_space(BLOCK);
+            let copy = Cleaned::Copy {
+                keep: cleaning.keep,
+                bake_turn: cleaning.bake_turn,
+            };
+            let mut outcome = match answers(ui, "Save a copy", "Enter to save, Esc to cancel") {
+                Some(true) => Some(copy),
+                Some(false) => Some(Cleaned::Cancelled),
+                None => None,
+            };
             if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 outcome = Some(Cleaned::Copy {
                     keep: cleaning.keep,
@@ -2865,9 +3471,10 @@ fn clean_box(ui: &mut egui::Ui, cleaning: &mut Cleaning) -> Option<Cleaned> {
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 outcome = Some(Cleaned::Cancelled);
             }
-        });
-
-    outcome
+            outcome
+        })
+    });
+    if closed { Some(Cleaned::Cancelled) } else { outcome }
 }
 
 /// What a one-line box is asking for.
@@ -2941,25 +3548,10 @@ enum Typed {
 /// toggle the zebra. That last part is the application's job: this reports
 /// that it is open, and the application stops answering keys.
 fn line_box(ui: &mut egui::Ui, typing: &mut Typing, focused: &mut bool) -> Option<Typed> {
-    let mut outcome = None;
     let asking = typing.asking;
-
-    egui::Window::new(asking.title())
-        .collapsible(false)
-        .resizable(false)
-        // See the settings dialog: a viewer that lays out only on demand
-        // cannot animate, so a faded window stalls half-drawn.
-        .fade_in(false)
-        .fade_out(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ui.ctx(), |ui| {
-            ui.set_min_width(360.0);
-
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut typing.text)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(asking.hint()),
-            );
+    let (closed, outcome) = controls::dialog(ui, "line", asking.title(), "Close and change nothing (Esc)", 420.0, Over::Everything, |ui| {
+        body(ui, |ui| {
+            let field = ui.add(controls::field(&mut typing.text, asking.hint()).desired_width(f32::INFINITY));
 
             // Focus on the frame after the box appears: egui gives focus to a
             // widget by id, and the widget does not exist until it has been
@@ -2987,16 +3579,12 @@ fn line_box(ui: &mut egui::Ui, typing: &mut Typing, focused: &mut bool) -> Optio
                 }
             }
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button(asking.commit()).clicked() {
-                    outcome = Some(Typed::Commit(typing.text.clone()));
-                }
-                if ui.button("Cancel").clicked() {
-                    outcome = Some(Typed::Cancelled);
-                }
-                ui.label(egui::RichText::new(asking.help()).weak().small());
-            });
+            ui.add_space(BLOCK);
+            let mut outcome = match answers(ui, asking.commit(), asking.help()) {
+                Some(true) => Some(Typed::Commit(typing.text.clone())),
+                Some(false) => Some(Typed::Cancelled),
+                None => None,
+            };
 
             // Enter commits from inside the field, which is where the hands
             // already are.
@@ -3006,7 +3594,10 @@ fn line_box(ui: &mut egui::Ui, typing: &mut Typing, focused: &mut bool) -> Optio
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 outcome = Some(Typed::Cancelled);
             }
-        });
+            outcome
+        })
+    });
+    let outcome = if closed { Some(Typed::Cancelled) } else { outcome };
 
     // An empty name is not a rename. Treated as a cancel rather than handed
     // to the file layer, which would refuse it with a message about something
@@ -3036,26 +3627,19 @@ fn select_range(ui: &egui::Ui, id: egui::Id, from: usize, to: usize) {
 /// Centred like the key sheet rather than tucked in a corner: this is read
 /// once, deliberately, to answer a question — not watched while working, the
 /// way the histogram and the eyedropper are.
-fn passport_panel(ui: &mut egui::Ui, passport: &Passport) -> Option<Action> {
-    let mut action = None;
-    egui::Window::new("Colour")
-        .collapsible(false)
-        .resizable(false)
-        // See the settings dialog: a viewer that lays out only on demand
-        // cannot animate, so a faded window stalls half-drawn.
-        .fade_in(false)
-        .fade_out(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ui.ctx(), |ui| {
-            ui.set_max_width(420.0);
+///
+/// Returns what was pressed, and whether that was the cross.
+fn passport_panel(ui: &mut egui::Ui, passport: &Passport) -> (Option<Action>, bool) {
+    let (closed, action) = controls::dialog(ui, "colour", "Colour", "Close (Esc)", 440.0, Over::Picture, |ui| {
+        body(ui, |ui| {
             ui.label(passport.summary());
-            ui.add_space(8.0);
+            ui.add_space(BLOCK);
 
             egui::Grid::new("passport").num_columns(2).spacing([18.0, 4.0]).show(ui, |ui| {
                 // The two ends of the path, named as the profiles name
                 // themselves rather than as the viewer's guess at what they
                 // are.
-                ui.label("This file");
+                dim(ui, "This file");
                 ui.label(match &passport.source {
                     Some(name) => name.clone(),
                     // Not "sRGB": an untagged file is passed through rather
@@ -3064,11 +3648,11 @@ fn passport_panel(ui: &mut egui::Ui, passport: &Passport) -> Option<Action> {
                 });
                 ui.end_row();
 
-                ui.label("This display");
+                dim(ui, "This display");
                 ui.label(passport.display.clone().unwrap_or_else(|| "unnamed".to_string()));
                 ui.end_row();
 
-                ui.label("Between them");
+                dim(ui, "Between them");
                 ui.label(if passport.converting {
                     format!("converted, moving a primary by up to {:.0}%", passport.distance * 100.0)
                 } else {
@@ -3077,64 +3661,72 @@ fn passport_panel(ui: &mut egui::Ui, passport: &Passport) -> Option<Action> {
                 ui.end_row();
             });
 
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("The conversion happens on the GPU, per frame, from the pixels as the file stored them.")
-                    .weak()
-                    .small(),
-            );
-            ui.add_space(6.0);
+            ui.add_space(BLOCK);
+            controls::hint(ui, "The conversion happens on the GPU, per frame, from the pixels as the file stored them.");
+            ui.add_space(BLOCK);
             // The question this panel answers is usually asked of somebody
             // else — "why does it look wrong here" — and the answer has to
             // travel whole: a screenshot of a dialog is not something anyone
             // can search, quote or paste into an issue.
-            if ui
-                .button("Copy as Markdown")
-                .on_hover_text("The whole passport, as a block to paste into a chat or an issue  (Shift+K)")
-                .clicked()
-            {
-                action = Some(Action::CopyPassport);
-            }
-        });
-    action
+            let copy = controls::button(ui, "Copy as Markdown");
+            let copy = controls::tip(copy, "The whole passport, as a block to paste into a chat or an issue", "Shift+K");
+            copy.clicked().then_some(Action::CopyPassport)
+        })
+    });
+    (action, closed)
 }
 
 /// Every key there is, because the chrome does not advertise them.
-fn key_sheet(ui: &mut egui::Ui, sorting_set: bool, programs_set: bool, hotkey: Option<String>) {
-    egui::Window::new("Keys")
-        .collapsible(false)
-        .resizable(false)
-        // See the settings dialog: a viewer that lays out only on demand
-        // cannot animate, so a faded window stalls half-drawn.
-        .fade_in(false)
-        .fade_out(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ui.ctx(), |ui| {
-            egui::Grid::new("keys").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
-                for (key, action) in KEYS {
-                    // The hotkey's row names the key this viewer is actually
-                    // listening for: the list holds the default, and a
-                    // person who chose another should not be told the old one.
-                    let key = match *key {
-                        HOTKEY_ROW => hotkey.as_deref().unwrap_or("(off)"),
-                        other => other,
-                    };
-                    ui.label(monospace(key));
-                    ui.label(*action);
-                    ui.end_row();
-                }
+///
+/// In as many columns as the window has room for, and scrolled when even that
+/// is not enough: the list outgrew a laptop's screen at 150% some versions ago,
+/// and one that runs off the bottom hides exactly the keys nobody remembers.
+///
+/// Returns whether its cross was pressed.
+fn key_sheet(ui: &mut egui::Ui, sorting_set: bool, programs_set: bool, hotkey: Option<&str>) -> bool {
+    let window = ui.ctx().content_rect();
+    let columns = if window.width() >= 980.0 { 2 } else { 1 };
+    let width = if columns == 2 { 940.0 } else { (window.width() - 32.0).clamp(280.0, 560.0) };
+    let height = (window.height() - 180.0).max(120.0);
+    let (closed, _) = controls::dialog(ui, "keys", "Keys", "Close the list (Esc)", width, Over::Picture, |ui| {
+        body(ui, |ui| {
+            crate::theme::over_photograph(ui);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                let share = KEYS.len().div_ceil(columns);
+                ui.columns(columns, |places| {
+                    for (place, keys) in places.iter_mut().zip(KEYS.chunks(share)) {
+                        egui::Grid::new(("keys", keys.as_ptr() as usize))
+                            .num_columns(2)
+                            .spacing([16.0, 4.0])
+                            .show(place, |ui| {
+                                for (key, action) in keys {
+                                    // The hotkey's row names the key this viewer
+                                    // is actually listening for: the list holds
+                                    // the default, and a person who chose
+                                    // another should not be told the old one.
+                                    let key = match *key {
+                                        HOTKEY_ROW => hotkey.unwrap_or("(off)"),
+                                        other => other,
+                                    };
+                                    ui.label(monospace(key));
+                                    ui.add(egui::Label::new(*action).wrap());
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
             });
             ui.add_space(8.0);
             if !sorting_set {
-                ui.label(egui::RichText::new("The digit keys have no folders yet — set them in Settings, under Files.").weak());
-                ui.add_space(4.0);
+                controls::hint(ui, "The digit keys have no folders yet — set them in Settings, under Files.");
             }
             if !programs_set {
-                ui.label(egui::RichText::new("Alt and a digit have no programs yet — set them in Settings, under Programs.").weak());
-                ui.add_space(4.0);
+                controls::hint(ui, "Alt and a digit have no programs yet — set them in Settings, under Programs.");
             }
-            ui.label(egui::RichText::new(TOOLBAR_HINT).weak());
+            controls::hint(ui, TOOLBAR_HINT);
         });
+    });
+    closed
 }
 
 /// The settings, sections down the left and the chosen one on the right.
@@ -3157,128 +3749,154 @@ fn settings_dialog(
     hotkey_text: &mut Option<String>,
     hotkey_status: Option<&str>,
     update_status: Option<&str>,
+    check_updates: &mut bool,
 ) -> bool {
-    let mut edited = false;
+    // A fixed size rather than whatever the tallest section wants: the
+    // sections are not all the same height, and the shortest must not make the
+    // window jump when it is picked. Less only where the window has less.
+    let window = ui.ctx().content_rect().shrink(16.0);
+    let width = SETTINGS_SIZE.x.min(window.width());
+    // The title, the line at the foot and the two rules between them.
+    let height = (SETTINGS_SIZE.y.min(window.height()) - 82.0).max(120.0);
 
-    // Closed by its own button as well as by Esc: a dialog with no visible
-    // way out is one people hunt for a way out of. `open` is what puts the
-    // cross in the title bar, so the bar stays -- only the collapse arrow and
-    // the resize corner are taken away.
-    let mut open = true;
+    // A narrow window takes from the list first: its names are short, and what
+    // is on the right has sliders and paths in it.
+    let sections_width = if width < NARROW_SETTINGS { NARROW_SECTIONS } else { SECTIONS_WIDTH };
 
-    egui::Window::new("Settings")
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        // No fade, in or out. egui animates a window's opacity over a fifth
-        // of a second, and an animation needs a frame for every step of it —
-        // but this viewer only lays out when something asks it to, so the
-        // dialog appeared half-transparent and stopped there until the
-        // pointer moved. Asking for frames through the fade would mean
-        // spending the idle promise on a decoration; the dialog is a place
-        // you go to, and it can simply be there.
-        .fade_in(false)
-        .fade_out(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        // A modest fixed size rather than whatever the tallest section wants:
-        // without it the window grows to the content and a centred anchor
-        // then pushes its ends off the top and bottom of the screen, which is
-        // exactly what shipped in the first cut of this dialog.
-        .default_width(470.0)
-        .max_height(SETTINGS_HEIGHT)
-        .show(ui.ctx(), |ui| {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_min_width(104.0);
-                    for choice in Section::ALL {
-                        ui.selectable_value(section, choice, choice.name());
-                    }
+    let (cross, edited) = controls::dialog(ui, "settings", "Settings", "Close settings (Esc)", width, Over::Everything, |ui| {
+        let edited = ui
+            .horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                // Both halves are columns, said outright: a frame lays out the
+                // way the row it stands in does.
+                let column = egui::Layout::top_down(egui::Align::Min);
+                let list = egui::vec2(sections_width, height);
+                let sections = ui.allocate_ui_with_layout(list, column, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                        ui.set_width(sections_width - 16.0);
+                        ui.set_height(height - 16.0);
+                        // In a low window the list is longer than the room, and would push the cross off the top.
+                        egui::ScrollArea::vertical().id_salt("sections").max_height(height - 16.0).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for choice in Section::ALL {
+                                if controls::nav_row(ui, choice.name(), *section == choice).clicked() {
+                                    *section = choice;
+                                }
+                            }
+                        });
+                    })
                 });
+                let line = sections.response.rect.right_top();
+                ui.painter()
+                    .vline(line.x, line.y..=line.y + height, egui::Stroke::new(1.0, crate::theme::palette(ui).line));
 
-                separator_vertical(ui);
-
-                ui.vertical(|ui| {
-                    ui.set_min_width(330.0);
-                    // The sections are not all the same height, and the
-                    // shortest must not make the window jump when it is
-                    // picked. The area is held to one height and scrolls if a
-                    // later version's section outgrows it.
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), column, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(SETTINGS_HEIGHT - 64.0)
+                        .id_salt(section.name())
+                        .max_height(height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            edited = match *section {
-                                Section::Gestures => gestures_section(ui, &mut config.gestures),
-                                Section::Files => files_section(ui, &mut config.sorting),
-                                Section::Programs => programs_section(ui, &mut config.programs),
-                                Section::Appearance => appearance_section(ui, &mut config.appearance),
-                                Section::Opening => opening_section(ui, &mut config.behaviour, hotkey_text, hotkey_status),
-                                Section::Slideshow => slideshow_section(ui, &mut config.slideshow),
-                                Section::Tools => tools_section(ui, &mut config.tools),
-                                Section::Sending => sending_section(ui, &mut config.sending),
-                                Section::Desktop => desktop_section(ui, &mut config.wallpaper, wallpaper, stop),
-                                Section::Updates => updates_section(ui, &mut config.updates, update_status),
-                            };
-                        });
-                });
-            });
-
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(SETTINGS_HINT).weak());
+                            ui.spacing_mut().item_spacing = crate::theme::ITEM_SPACING;
+                            let margin = egui::Margin::symmetric(20, 14);
+                            let room = ui.available_width() - margin.sum().x;
+                            ui.spacing_mut().slider_width = (room - SLIDER_FIGURE).clamp(60.0, 220.0);
+                            egui::Frame::new()
+                                .inner_margin(margin)
+                                .show(ui, |ui| match *section {
+                                    Section::Gestures => gestures_section(ui, &mut config.gestures),
+                                    Section::Files => files_section(ui, &mut config.sorting),
+                                    Section::Programs => programs_section(ui, &mut config.programs),
+                                    Section::Appearance => appearance_section(ui, &mut config.appearance),
+                                    Section::Opening => opening_section(ui, &mut config.behaviour, hotkey_text, hotkey_status),
+                                    Section::Slideshow => slideshow_section(ui, &mut config.slideshow),
+                                    Section::Tools => tools_section(ui, &mut config.tools),
+                                    Section::Sending => sending_section(ui, &mut config.sending),
+                                    Section::Desktop => desktop_section(ui, &mut config.wallpaper, wallpaper, stop),
+                                    Section::Updates => updates_section(ui, &mut config.updates, update_status, check_updates),
+                                })
+                                .inner
+                        })
+                        .inner
+                })
+                .inner
+            })
+            .inner;
+        controls::edge(ui);
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+            controls::hint(ui, SETTINGS_HINT);
         });
+        edited
+    });
 
     // The cross was pressed. Reported the same way an edit is, so the caller
     // puts the dialog away rather than the dialog reaching for the interface.
-    if !open {
+    if cross {
         *closed = true;
     }
 
     edited
 }
 
-/// How tall the settings window is allowed to be.
-///
-/// Chosen so the whole dialog fits a laptop screen with room to spare: the
-/// sections are short, and a settings window that has to be scrolled as a
-/// whole is one whose sections were badly divided.
-const SETTINGS_HEIGHT: f32 = 340.0;
+/// How big the settings are, in a window that has room for them.
+const SETTINGS_SIZE: egui::Vec2 = egui::vec2(720.0, 600.0);
+
+/// How wide the list of sections is.
+const SECTIONS_WIDTH: f32 = 168.0;
+
+/// The same where the settings are narrower than [`NARROW_SETTINGS`].
+const NARROW_SECTIONS: f32 = 116.0;
+
+/// The width under which the settings are short of room.
+const NARROW_SETTINGS: f32 = 560.0;
+
+/// What a slider's figure and the space before it take.
+const SLIDER_FIGURE: f32 = 84.0;
 
 /// What the settings dialog says about itself, where a person would read it.
 const SETTINGS_HINT: &str = "Changes take effect at once. Esc closes.";
 
+/// The name of a section, at its top.
+fn title(ui: &mut egui::Ui, words: &str) {
+    ui.label(egui::RichText::new(words).heading());
+    ui.add_space(8.0);
+}
+
+/// The name of a second subject in the same section.
+fn subtitle(ui: &mut egui::Ui, words: &str) {
+    ui.add_space(18.0);
+    ui.label(egui::RichText::new(words).semibold());
+}
+
 /// The wheel and the mouse.
 fn gestures_section(ui: &mut egui::Ui, gestures: &mut Gestures) -> bool {
     let mut edited = false;
-
-    ui.label(egui::RichText::new("Gestures").strong());
-    ui.add_space(6.0);
+    title(ui, "Gestures");
 
     edited |= choice(ui, "Wheel", &mut gestures.wheel, &[(Wheel::Zoom, "zoom"), (Wheel::Step, "next image")]);
     // Said rather than left to be discovered: the setting chooses which
     // gesture is the bare one, and a person who wants the other needs to know
     // it did not go away.
-    ui.label(
-        egui::RichText::new(match gestures.wheel {
+    controls::hint(
+        ui,
+        match gestures.wheel {
             Wheel::Zoom => "Ctrl+wheel steps through the folder.",
             Wheel::Step => "Ctrl+wheel zooms.",
-        })
-        .weak()
-        .small(),
+        },
     );
-    ui.add_space(6.0);
+    ui.add_space(BLOCK);
 
-    edited |= ui.checkbox(&mut gestures.invert_wheel, "Reverse the wheel's direction").changed();
-    edited |= ui.checkbox(&mut gestures.middle_toggles, "Middle click toggles fit and 100%").changed();
+    edited |= controls::check(ui, &mut gestures.invert_wheel, "Reverse the wheel's direction").changed();
+    edited |= controls::check(ui, &mut gestures.middle_toggles, "Middle click toggles fit and 100%").changed();
 
-    ui.add_space(6.0);
-    ui.label("Zoom per notch");
-    edited |= ui
-        .add(
-            egui::Slider::new(&mut gestures.zoom_step, MIN_ZOOM_STEP..=MAX_ZOOM_STEP)
-                .custom_formatter(|value, _| format!("{:.0}%", (value - 1.0) * 100.0))
-                .custom_parser(|text| text.trim_end_matches('%').parse::<f64>().ok().map(|percent| percent / 100.0 + 1.0)),
-        )
-        .changed();
+    ui.add_space(BLOCK);
+    dim(ui, "Zoom per notch");
+    edited |= controls::slider(
+        ui,
+        egui::Slider::new(&mut gestures.zoom_step, MIN_ZOOM_STEP..=MAX_ZOOM_STEP)
+            .custom_formatter(|value, _| format!("{:.0}%", (value - 1.0) * 100.0))
+            .custom_parser(|text| text.trim_end_matches('%').parse::<f64>().ok().map(|percent| percent / 100.0 + 1.0)),
+    )
+    .changed();
 
     edited
 }
@@ -3286,46 +3904,60 @@ fn gestures_section(ui: &mut egui::Ui, gestures: &mut Gestures) -> bool {
 /// What is on screen besides the picture.
 fn appearance_section(ui: &mut egui::Ui, appearance: &mut Appearance) -> bool {
     let mut edited = false;
-
-    ui.label(egui::RichText::new("View").strong());
-    ui.add_space(6.0);
+    title(ui, "View");
 
     edited |= chrome_choice(ui, "Toolbar", &mut appearance.toolbar);
-    ui.add_space(6.0);
+    ui.add_space(BLOCK);
     edited |= chrome_choice(ui, "Status line", &mut appearance.status_line);
-    ui.add_space(6.0);
+    ui.add_space(BLOCK);
     edited |= choice(
         ui,
         "Minimap",
         &mut appearance.minimap,
         &[(Minimap::Zoomed, "when zoomed"), (Minimap::Always, "always"), (Minimap::Never, "never")],
     );
-    ui.label(
-        egui::RichText::new("Where in the picture the window is, once part of it is off screen.")
-            .weak()
-            .small(),
-    );
+    controls::hint(ui, "Where in the picture the window is, once part of it is off screen.");
 
-    ui.add_space(8.0);
-    ui.label("Behind transparency");
-    ui.horizontal(|ui| {
-        for backdrop in Backdrop::ALL {
-            edited |= ui.selectable_value(&mut appearance.backdrop, backdrop, backdrop.label()).changed();
-        }
-    });
-    ui.label(egui::RichText::new("Where B starts. It still walks the four for the session.").weak().small());
+    ui.add_space(BLOCK);
+    let backdrops: Vec<_> = Backdrop::ALL.into_iter().map(|backdrop| (backdrop, backdrop.label())).collect();
+    edited |= choice(ui, "Behind transparency", &mut appearance.backdrop, &backdrops);
+    controls::hint(ui, "Where B starts. It still walks the four for the session.");
 
-    ui.add_space(8.0);
+    ui.add_space(BLOCK);
     // The decision, said where someone would go looking for the switch that
     // is not here. See the reference layout: the scene behind a photograph
     // stays dark so the photograph is what is lit.
-    ui.label(
-        egui::RichText::new("The viewer is dark by decision: the scene behind a photograph stays dark so the photograph is what is lit.")
-            .weak()
-            .small(),
+    controls::hint(
+        ui,
+        "The viewer is dark by decision: the scene behind a photograph stays dark so the photograph is what is lit.",
     );
 
     edited
+}
+
+/// A path in the settings, typed: the key it answers to, and the box.
+///
+/// Edited as text, so an empty box means "none" and there is nothing to clear
+/// separately.
+fn path_row(ui: &mut egui::Ui, key: &str, path: &mut std::path::PathBuf, hint: &str) -> bool {
+    ui.horizontal(|ui| {
+        let (place, _) = ui.allocate_exact_size(egui::vec2(52.0, 32.0), egui::Sense::hover());
+        let dim = crate::theme::palette(ui).dim;
+        ui.painter().text(
+            place.left_center(),
+            egui::Align2::LEFT_CENTER,
+            key,
+            egui::TextStyle::Monospace.resolve(ui.style()),
+            dim,
+        );
+        let mut text = path.to_string_lossy().into_owned();
+        let changed = ui.add(controls::field(&mut text, hint).desired_width(f32::INFINITY)).changed();
+        if changed {
+            *path = std::path::PathBuf::from(text.trim());
+        }
+        changed
+    })
+    .inner
 }
 
 /// The folders the digit keys sort a picture into.
@@ -3339,33 +3971,17 @@ fn appearance_section(ui: &mut egui::Ui, appearance: &mut Appearance) -> bool {
 /// which is a version of its own; typing works today, and a path can be pasted
 /// from an Explorer window with Ctrl+V.
 fn files_section(ui: &mut egui::Ui, sorting: &mut Sorting) -> bool {
-    let mut edited = false;
-
-    ui.label(egui::RichText::new("Sorting folders").strong());
-    ui.add_space(2.0);
-    ui.label(
-        egui::RichText::new("Ctrl and a digit move the picture there; add Shift to copy it. The folder is made if it is not there yet.")
-            .weak()
-            .small(),
+    title(ui, "Sorting folders");
+    controls::hint(
+        ui,
+        "Ctrl and a digit move the picture there; add Shift to copy it. The folder is made if it is not there yet.",
     );
     ui.add_space(8.0);
 
-    egui::Grid::new("sorting").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        for (index, folder) in sorting.folders.iter_mut().enumerate() {
-            ui.label(format!("Ctrl+{}", index + 1));
-
-            // The path is edited as text, so an empty box means "no folder"
-            // and there is nothing to clear separately.
-            let mut text = folder.to_string_lossy().into_owned();
-            let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(300.0).hint_text("no folder set"));
-            if response.changed() {
-                *folder = std::path::PathBuf::from(text.trim());
-                edited = true;
-            }
-            ui.end_row();
-        }
-    });
-
+    let mut edited = false;
+    for (index, folder) in sorting.folders.iter_mut().enumerate() {
+        edited |= path_row(ui, &format!("Ctrl+{}", index + 1), folder, "no folder set");
+    }
     edited
 }
 
@@ -3378,61 +3994,30 @@ fn files_section(ui: &mut egui::Ui, sorting: &mut Sorting) -> bool {
 /// Typed rather than picked, for the same reason the sorting folders are: the
 /// shell's picker needs a thread of its own, and a path pastes from Explorer.
 fn programs_section(ui: &mut egui::Ui, programs: &mut Programs) -> bool {
-    let mut edited = false;
-
-    ui.label(egui::RichText::new("Editor").strong());
-    ui.add_space(2.0);
-    ui.label(
-        egui::RichText::new("What E opens the picture in. Left empty, Windows picks the program registered to edit that kind of file.")
-            .weak()
-            .small(),
+    title(ui, "Programs");
+    controls::hint(
+        ui,
+        "What E opens the picture in. Left empty, Windows picks the program registered to edit that kind of file.",
     );
-    ui.add_space(8.0);
+    ui.add_space(4.0);
+    let mut edited = path_row(ui, "E", &mut programs.editor, "whatever Windows uses");
 
-    egui::Grid::new("editor").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        ui.label("E");
-        let mut text = programs.editor.to_string_lossy().into_owned();
-        let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(300.0).hint_text("whatever Windows uses"));
-        if response.changed() {
-            programs.editor = std::path::PathBuf::from(text.trim());
-            edited = true;
-        }
-        ui.end_row();
-    });
-
-    ui.add_space(14.0);
-    ui.label(egui::RichText::new("Programs").strong());
-    ui.add_space(2.0);
-    ui.label(
-        egui::RichText::new("Alt and a digit open the picture in one of these. The file is not reloaded afterwards; R does that.")
-            .weak()
-            .small(),
+    ui.add_space(BLOCK);
+    controls::hint(
+        ui,
+        "Alt and a digit open the picture in one of these, and they are the programs the right-click menu offers.",
     );
-    ui.add_space(8.0);
-
-    egui::Grid::new("programs").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        for (index, program) in programs.commands.iter_mut().enumerate() {
-            ui.label(format!("Alt+{}", index + 1));
-
-            let mut text = program.to_string_lossy().into_owned();
-            let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(300.0).hint_text("no program set"));
-            if response.changed() {
-                *program = std::path::PathBuf::from(text.trim());
-                edited = true;
-            }
-            ui.end_row();
-        }
-    });
-
+    ui.add_space(4.0);
+    for (index, program) in programs.commands.iter_mut().enumerate() {
+        edited |= path_row(ui, &format!("Alt+{}", index + 1), program, "no program set");
+    }
     edited
 }
 
 /// How an image arrives, and what the folder does.
 fn opening_section(ui: &mut egui::Ui, behaviour: &mut Behaviour, hotkey_text: &mut Option<String>, hotkey_status: Option<&str>) -> bool {
     let mut edited = false;
-
-    ui.label(egui::RichText::new("Opening").strong());
-    ui.add_space(6.0);
+    title(ui, "Opening");
 
     edited |= choice(
         ui,
@@ -3440,28 +4025,32 @@ fn opening_section(ui: &mut egui::Ui, behaviour: &mut Behaviour, hotkey_text: &m
         &mut behaviour.opening,
         &[(Opening::Fit, "fit to window"), (Opening::Actual, "100%")],
     );
-    ui.add_space(6.0);
+    ui.add_space(BLOCK);
 
-    edited |= ui.checkbox(&mut behaviour.hold_zoom, "Hold the framing across a step").changed();
-    ui.label(egui::RichText::new("What the L key toggles for one session.").weak().small());
-    ui.add_space(6.0);
+    edited |= controls::check(ui, &mut behaviour.hold_zoom, "Hold the framing across a step").changed();
+    controls::hint_under(ui, "What the L key toggles for one session.");
+    edited |= controls::check(ui, &mut behaviour.wrap, "Step past the last image to the first").changed();
+    ui.add_space(BLOCK);
 
-    edited |= ui.checkbox(&mut behaviour.wrap, "Step past the last image to the first").changed();
-    ui.add_space(6.0);
-
-    edited |= choice(
+    // The key alone is asked for here, and the way round it is usually meant
+    // comes with it: the row under it turns it over.
+    let mut key = behaviour.order.key;
+    let keys: Vec<(SortKey, String)> = SortKey::ALL.into_iter().map(|key| (key, key.label().to_lowercase())).collect();
+    let keys: Vec<(SortKey, &str)> = keys.iter().map(|(key, label)| (*key, label.as_str())).collect();
+    if choice(ui, "Order", &mut key, &keys) {
+        behaviour.order = Order::by(key);
+        edited = true;
+    }
+    ui.add_space(BLOCK);
+    edited |= choice(ui, "Direction", &mut behaviour.order.descending, &[(false, "ascending"), (true, "descending")]);
+    controls::hint(
         ui,
-        "Order",
-        &mut behaviour.order,
-        &[
-            (Order::by(SortKey::Name), "name"),
-            (Order::by(SortKey::Modified), "date modified"),
-            (Order::by(SortKey::Created), "date created"),
-            (Order::by(SortKey::Size), "size"),
-        ],
+        &format!("{}, in every folder. The count in the status line opens the same choice.", {
+            let first = behaviour.order.first();
+            format!("{}{}", first[..1].to_uppercase(), &first[1..])
+        }),
     );
 
-    ui.add_space(14.0);
     edited |= hotkey_field(ui, &mut behaviour.hotkey, hotkey_text, hotkey_status);
 
     edited
@@ -3471,34 +4060,33 @@ fn opening_section(ui: &mut egui::Ui, behaviour: &mut Behaviour, hotkey_text: &m
 ///
 /// Says everything that leaves the machine, here where the switch is: anyone
 /// wondering whether to leave this on is owed that sentence.
-fn updates_section(ui: &mut egui::Ui, updates: &mut Updates, status: Option<&str>) -> bool {
+fn updates_section(ui: &mut egui::Ui, updates: &mut Updates, status: Option<&str>, check: &mut bool) -> bool {
     let mut edited = false;
+    title(ui, "Updates");
 
-    ui.label(egui::RichText::new("Updates").strong());
-    ui.add_space(6.0);
     if let Some(status) = status {
         ui.label(status);
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
+    if controls::button(ui, "Check for updates").clicked() {
+        *check = true;
+    }
+    ui.add_space(BLOCK);
 
     let mut automatic = *updates == Updates::Automatic;
-    if ui.checkbox(&mut automatic, "Keep nitid up to date").changed() {
+    if controls::check(ui, &mut automatic, "Keep nitid up to date").changed() {
         *updates = if automatic { Updates::Automatic } else { Updates::Off };
         edited = true;
     }
-    ui.label(
-        egui::RichText::new(
-            "Once a day nitid asks GitHub whether there is a newer release, and installs it in the background - on a metered connection the download waits for one that is not. GitHub sees that someone asked, and from what address. \
-             Nothing else is sent, and no picture or file name ever leaves this machine.",
-        )
-        .weak()
-        .small(),
+    controls::hint_under(
+        ui,
+        "Once a day nitid asks GitHub whether there is a newer release, and installs it in the background - on a metered connection the download waits for one that is not. GitHub sees that someone asked, and from what address. \
+         Nothing else is sent, and no picture or file name ever leaves this machine.",
     );
     ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new("Off, nitid asks nobody anything. `nitid update` in a terminal still does it once, when you ask.")
-            .weak()
-            .small(),
+    controls::hint_under(
+        ui,
+        "Off, nitid asks nobody anything until you do: with the button above, or with `nitid update` in a terminal.",
     );
 
     edited
@@ -3515,18 +4103,24 @@ fn updates_section(ui: &mut egui::Ui, updates: &mut Updates, status: Option<&str
 fn hotkey_field(ui: &mut egui::Ui, hotkey: &mut Option<crate::hotkey::Hotkey>, text: &mut Option<String>, status: Option<&str>) -> bool {
     let mut edited = false;
 
-    ui.label(egui::RichText::new("Hotkey").strong());
-    ui.add_space(2.0);
-    ui.label(
-        egui::RichText::new("Pressed anywhere in Windows while nitid is open, it brings up the newest picture in the folders on the start screen.")
-            .weak()
-            .small(),
-    );
-    ui.add_space(6.0);
-
+    ui.add_space(BLOCK);
     let current = hotkey.map_or_else(|| "off".to_string(), |hotkey| hotkey.to_string());
     let typed = text.get_or_insert_with(|| current.clone());
-    let response = ui.add(egui::TextEdit::singleline(typed).desired_width(200.0).hint_text("Win+Alt+N, or off"));
+    let response = ui
+        .horizontal(|ui| {
+            ui.label(egui::RichText::new("Hotkey").semibold());
+            ui.add_space(4.0);
+            ui.add(
+                controls::field(typed, "Win+Alt+N, or off")
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(140.0),
+            )
+        })
+        .inner;
+    controls::hint(
+        ui,
+        "Pressed anywhere in Windows while nitid is open, it brings up the newest picture in the folders on the start screen.",
+    );
 
     let wanted = typed.trim();
     let reading = match wanted.to_ascii_lowercase().as_str() {
@@ -3540,7 +4134,7 @@ fn hotkey_field(ui: &mut egui::Ui, hotkey: &mut Option<crate::hotkey::Hotkey>, t
                 edited = true;
             }
             if let Some(status) = status {
-                ui.label(egui::RichText::new(status).weak().small());
+                controls::hint(ui, status);
             }
         }
         Err(why) => {
@@ -3558,41 +4152,33 @@ fn hotkey_field(ui: &mut egui::Ui, hotkey: &mut Option<crate::hotkey::Hotkey>, t
 /// How a slideshow runs, and where the other display is explained.
 fn slideshow_section(ui: &mut egui::Ui, slideshow: &mut crate::config::Slideshow) -> bool {
     let mut edited = false;
+    title(ui, "Slideshow");
 
-    ui.label(egui::RichText::new("Slideshow").strong());
-    ui.add_space(6.0);
-    ui.label("Each picture stays up for");
+    dim(ui, "Each picture stays up for");
     // Logarithmic, because the difference between two seconds and four is the
     // difference a person feels, and between eight minutes and ten it is not.
-    edited |= ui
-        .add(
-            egui::Slider::new(&mut slideshow.interval, crate::slideshow::MIN_INTERVAL..=crate::slideshow::MAX_INTERVAL)
-                .logarithmic(true)
-                .custom_formatter(|value, _| crate::slideshow::interval_text(value.round() as u32))
-                .custom_parser(seconds_from),
-        )
-        .changed();
-    ui.label(
-        egui::RichText::new("S shows the folder in order and Shift+S in a random one. During a show Space pauses, and ↑ ↓ change this.")
-            .weak()
-            .small(),
+    edited |= controls::slider(
+        ui,
+        egui::Slider::new(&mut slideshow.interval, crate::slideshow::MIN_INTERVAL..=crate::slideshow::MAX_INTERVAL)
+            .logarithmic(true)
+            .custom_formatter(|value, _| crate::slideshow::interval_text(value.round() as u32))
+            .custom_parser(seconds_from),
+    )
+    .changed();
+    controls::hint(
+        ui,
+        "S shows the folder in order and Shift+S in a random one. During a show Space pauses, and ↑ ↓ change this.",
     );
     ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new("The time starts once a picture is whole on screen, and an animation plays one whole cycle, up to a minute.")
-            .weak()
-            .small(),
+    controls::hint(
+        ui,
+        "The time starts once a picture is whole on screen, and an animation plays one whole cycle, up to a minute.",
     );
 
-    ui.add_space(10.0);
-    ui.label(egui::RichText::new("Another display").strong());
-    ui.add_space(2.0);
-    ui.label(
-        egui::RichText::new(
-            "D puts the picture on another display as well — a television, a projector — and leaves this window as it is. D again moves it to the next display, and after the last takes it away.",
-        )
-        .weak()
-        .small(),
+    subtitle(ui, "Another display");
+    controls::hint(
+        ui,
+        "D puts the picture on another display as well — a television, a projector — and leaves this window as it is. D again moves it to the next display, and after the last takes it away.",
     );
 
     edited
@@ -3607,14 +4193,13 @@ fn slideshow_section(ui: &mut egui::Ui, slideshow: &mut crate::config::Slideshow
 /// be choosing it blind. This section says what is running and lets it stop.
 fn desktop_section(ui: &mut egui::Ui, settings: &mut crate::wallpaper::Settings, status: Option<&str>, stop: &mut bool) -> bool {
     let mut edited = false;
+    title(ui, "Desktop picture");
 
-    ui.label(egui::RichText::new("Desktop picture").strong());
-    ui.add_space(6.0);
     match status {
         Some(status) => {
             ui.label(status);
-            ui.add_space(2.0);
-            if ui.button("Stop changing it").clicked() {
+            ui.add_space(4.0);
+            if controls::button(ui, "Stop changing it").clicked() {
                 *stop = true;
             }
         }
@@ -3623,25 +4208,21 @@ fn desktop_section(ui: &mut egui::Ui, settings: &mut crate::wallpaper::Settings,
         }
     }
 
-    ui.add_space(10.0);
-    ui.label("A folder changes it every");
+    ui.add_space(BLOCK);
     // Every step of the ladder as a choice of its own, wrapped: a drop-down
     // needs frames to open and close, and this viewer lays out only on demand.
-    ui.horizontal_wrapped(|ui| {
-        for minutes in crate::wallpaper::Every::LADDER {
-            let every = crate::wallpaper::Every::minutes(minutes);
-            edited |= ui.selectable_value(&mut settings.every, every, every.text()).changed();
-        }
-    });
+    let ladder: Vec<(crate::wallpaper::Every, String)> = crate::wallpaper::Every::LADDER
+        .into_iter()
+        .map(crate::wallpaper::Every::minutes)
+        .map(|every| (every, every.text()))
+        .collect();
+    let ladder: Vec<_> = ladder.iter().map(|(every, text)| (*every, text.as_str())).collect();
+    edited |= choice(ui, "A folder changes it every", &mut settings.every, &ladder);
     if !crate::wallpaper::Every::LADDER.contains(&settings.every.in_minutes()) {
-        ui.label(
-            egui::RichText::new(format!("Now every {}, as set from the command line.", settings.every.text()))
-                .weak()
-                .small(),
-        );
+        controls::hint(ui, &format!("Now every {}, as set from the command line.", settings.every.text()));
     }
 
-    ui.add_space(6.0);
+    ui.add_space(BLOCK);
     edited |= choice(
         ui,
         "The picture is",
@@ -3649,19 +4230,15 @@ fn desktop_section(ui: &mut egui::Ui, settings: &mut crate::wallpaper::Settings,
         &[(crate::fit::Fit::Fill, "filling the screen"), (crate::fit::Fit::Fit, "whole on the screen")],
     );
 
-    ui.add_space(8.0);
-    ui.label(
-        egui::RichText::new(
-            "W puts the picture on screen on the desktop. Shift+W changes it from the open folder instead — only the names Ctrl+F narrowed the walk to, a picture that has just arrived first — and Shift+W again stops it.",
-        )
-        .weak()
-        .small(),
+    ui.add_space(BLOCK);
+    controls::hint(
+        ui,
+        "W puts the picture on screen on the desktop. Shift+W changes it from the open folder instead — only the names Ctrl+F narrowed the walk to, a picture that has just arrived first — and Shift+W again stops it.",
     );
     ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new("The desktop gets a copy made for it: in sRGB, upright, and no bigger than the largest display needs. nitid wallpaper does the same from a terminal.")
-            .weak()
-            .small(),
+    controls::hint(
+        ui,
+        "The desktop gets a copy made for it: in sRGB, upright, and no bigger than the largest display needs. nitid wallpaper does the same from a terminal.",
     );
 
     edited
@@ -3687,73 +4264,65 @@ fn seconds_from(text: &str) -> Option<f64> {
     (total > 0.0).then_some(total)
 }
 
-/// The colour tools.
 /// What `Ctrl+Alt+C` makes of a picture before it goes on the clipboard.
 fn sending_section(ui: &mut egui::Ui, sending: &mut crate::config::Sending) -> bool {
     let mut edited = false;
+    title(ui, "Sending");
 
-    ui.label(egui::RichText::new("Sending").strong());
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new("Ctrl+Alt+C puts a JPEG on the clipboard alongside the pixels, made to fit here. A size rather than a quality: what a quality weighs depends on the picture, and an attachment limit does not.")
-            .weak()
-            .small(),
+    controls::hint(
+        ui,
+        "Ctrl+Alt+C puts a JPEG on the clipboard alongside the pixels, made to fit here. A size rather than a quality: what a quality weighs depends on the picture, and an attachment limit does not.",
     );
-    ui.add_space(8.0);
+    ui.add_space(BLOCK);
 
-    ui.label("At most");
-    edited |= ui.add(egui::Slider::new(&mut sending.budget_kb, 50..=5000).suffix(" KB")).changed();
+    dim(ui, "At most");
+    edited |= controls::slider(ui, egui::Slider::new(&mut sending.budget_kb, 50..=5000).suffix(" KB")).changed();
 
-    ui.add_space(8.0);
-    ui.label("Shrunk so its longest side is at most");
-    edited |= ui.add(egui::Slider::new(&mut sending.width, 0..=8000).suffix(" px")).changed();
+    ui.add_space(BLOCK);
+    dim(ui, "Shrunk so its longest side is at most");
+    edited |= controls::slider(ui, egui::Slider::new(&mut sending.width, 0..=8000).suffix(" px")).changed();
     if sending.width == 0 {
-        ui.label(
-            egui::RichText::new("Zero leaves the size alone and lets the budget do the work.")
-                .weak()
-                .small(),
-        );
+        controls::hint(ui, "Zero leaves the size alone and lets the budget do the work.");
     }
 
     edited
 }
 
+/// The colour tools.
 fn tools_section(ui: &mut egui::Ui, tools: &mut Tools) -> bool {
     let mut edited = false;
+    title(ui, "Colour");
 
-    ui.label(egui::RichText::new("Colour").strong());
+    dim(ui, "Clipping marks a highlight at or above");
+    edited |= controls::slider(
+        ui,
+        egui::Slider::new(&mut tools.clip_high, 0.5..=1.0)
+            .custom_formatter(percent)
+            .custom_parser(from_percent),
+    )
+    .changed();
+
     ui.add_space(6.0);
+    dim(ui, "and a shadow at or below");
+    edited |= controls::slider(
+        ui,
+        egui::Slider::new(&mut tools.clip_low, 0.0..=0.5)
+            .custom_formatter(percent)
+            .custom_parser(from_percent),
+    )
+    .changed();
 
-    ui.label("Clipping marks a highlight at or above");
-    edited |= ui
-        .add(
-            egui::Slider::new(&mut tools.clip_high, 0.5..=1.0)
-                .custom_formatter(percent)
-                .custom_parser(from_percent),
-        )
-        .changed();
-
-    ui.add_space(4.0);
-    ui.label("and a shadow at or below");
-    edited |= ui
-        .add(
-            egui::Slider::new(&mut tools.clip_low, 0.0..=0.5)
-                .custom_formatter(percent)
-                .custom_parser(from_percent),
-        )
-        .changed();
-
-    ui.add_space(8.0);
+    ui.add_space(BLOCK);
     edited |= choice(
         ui,
         "Eyedropper reads in",
         &mut tools.units,
         &[(Units::Bytes, "0–255"), (Units::Percent, "%"), (Units::Hex, "hex")],
     );
-    ui.add_space(6.0);
+    ui.add_space(BLOCK);
     edited |= choice(ui, "A click copies", &mut tools.copies, &[(Copies::Hex, "hex"), (Copies::Channels, "channels")]);
-    ui.add_space(6.0);
-    edited |= ui.checkbox(&mut tools.magnifier, "Show the pixels around the pointer, magnified").changed();
+    ui.add_space(BLOCK);
+    edited |= controls::check(ui, &mut tools.magnifier, "Show the pixels around the pointer, magnified").changed();
 
     edited
 }
@@ -3773,14 +4342,8 @@ fn from_percent(text: &str) -> Option<f64> {
 /// row: a settings page whose controls each look slightly different reads as
 /// several pages that happen to be next to each other.
 fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, value: &mut T, options: &[(T, &str)]) -> bool {
-    let mut edited = false;
-    ui.label(label);
-    ui.horizontal(|ui| {
-        for (option, name) in options {
-            edited |= ui.selectable_value(value, *option, *name).changed();
-        }
-    });
-    edited
+    dim(ui, label);
+    controls::segmented(ui, label, value, options)
 }
 
 /// When a strip of chrome is shown.
@@ -3793,11 +4356,6 @@ fn chrome_choice(ui: &mut egui::Ui, label: &str, value: &mut Chrome) -> bool {
     )
 }
 
-/// The rule between the section list and the section.
-fn separator_vertical(ui: &mut egui::Ui) {
-    ui.add(egui::Separator::default().vertical().spacing(16.0));
-}
-
 /// The keys, in the order a person meets them.
 ///
 /// Kept beside the handler it describes rather than in the documentation,
@@ -3806,11 +4364,14 @@ fn separator_vertical(ui: &mut egui::Ui) {
 pub const KEYS: &[(&str, &str)] = &[
     ("← →", "previous / next image"),
     ("Home End", "first / last image"),
+    ("A", "the next order of the folder: name, date modified, date created, size"),
+    ("Shift+A", "the same order, the other way round"),
     ("Space", "pause a slideshow or an animation, the next image, or the end of a look from Explorer"),
     ("Wheel", "zoom around the cursor, or step through the folder"),
     ("Ctrl+Wheel", "whichever of the two the bare wheel is not"),
     ("Drag", "pan"),
     ("Middle click", "toggle fit and 100%"),
+    ("Right click", "what can be done with the picture, as a menu"),
     ("0 1", "fit to window / actual size"),
     ("Z", "hold for 100% under the cursor"),
     ("L", "hold the framing across a step"),
@@ -3863,7 +4424,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("?", "this list"),
     (
         "Esc",
-        "leave a crop, the settings, a comparison, a slideshow or the other display; otherwise quit",
+        "leave a menu, a crop, the settings, a sheet, a comparison, a slideshow or the other display; otherwise quit",
     ),
 ];
 
@@ -3874,125 +4435,314 @@ const HOTKEY_ROW: &str = "Win+Alt+N";
 /// What the toolbar is, said where a person looking for it would read it.
 const TOOLBAR_HINT: &str = "Every one of these is on the toolbar too, which appears when the pointer reaches the top of the window.";
 
-/// How far above the bottom of the window the toasts and the comparison's
-/// table sit: clear of the status line.
-const ABOVE_STATUS: f32 = 52.0;
+/// How far above the bottom of the window the toasts sit: clear of the status
+/// line.
+const ABOVE_STATUS: f32 = 48.0;
 
 /// Messages, stacked above the status line — and above `lift` more, where the
-/// comparison's table already is.
-fn toast_stack(ui: &mut egui::Ui, toasts: &[(String, f32)], lift: f32) {
+/// comparison's strip already is.
+fn toast_stack(ui: &mut egui::Ui, toasts: &[Message], lift: f32) {
     if toasts.is_empty() {
         return;
     }
 
+    let window = ui.ctx().content_rect().width();
     area("toasts")
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -ABOVE_STATUS - lift))
         .interactable(false)
         .show(ui.ctx(), |ui| {
             let palette = crate::theme::palette(ui);
-            for (text, opacity) in toasts {
-                egui::Frame::new()
-                    .fill(crate::theme::faded(crate::theme::panel(ui), *opacity))
-                    .stroke(egui::Stroke::new(1.0, crate::theme::faded(palette.line_2, *opacity)))
-                    .inner_margin(egui::Margin::symmetric(14, 8))
-                    .corner_radius(crate::theme::PANEL_RADIUS)
+            for toast in toasts {
+                let faded = |colour| crate::theme::faded(colour, toast.opacity);
+                let frame = controls::floating(ui.ctx(), crate::theme::dowel::radius::MD, egui::Margin::symmetric(14, 8));
+                let shadow = egui::Shadow {
+                    color: faded(frame.shadow.color),
+                    ..frame.shadow
+                };
+                frame
+                    .fill(faded(palette.raise))
+                    .stroke(egui::Stroke::new(1.0, faded(palette.line_2)))
+                    .shadow(shadow)
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(text).color(crate::theme::faded(palette.text, *opacity)));
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.horizontal(|ui| match &toast.about {
+                            None => {
+                                ui.label(egui::RichText::new(&toast.text).color(faded(palette.text)));
+                            }
+                            Some(about) => {
+                                let (tick, _) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), egui::Sense::hover());
+                                crate::icons::paint(ui, Icon::Check, 16.0, tick, faded(palette.good));
+                                ui.label(egui::RichText::new(&toast.text).semibold().color(faded(palette.text)));
+                                let font = egui::TextStyle::Monospace.resolve(ui.style());
+                                let measure = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), palette.dim).size().x;
+                                let about = fit_tail(about, (window - 280.0).max(120.0), &measure);
+                                ui.label(monospace(about).color(faded(palette.dim)));
+                            }
+                        });
                     });
             }
         });
 }
 
-/// A name in the corner of each pane: which picture is which.
-///
-/// Side by side, the pinned one says it is pinned; in a blink the one tag
-/// follows the picture that is up, which is the only way to tell the two
-/// apart at a glance when they are nearly identical — the case a blink is for.
-fn pane_tags(ui: &mut egui::Ui, status: &Status, compared: &Compared, toolbar_shown: bool) {
-    let below_toolbar = if toolbar_shown { TOOLBAR_HEIGHT } else { 0.0 };
-    let pinned = (compared.panes[0], true, compared.pinned_name.as_str(), compared.pinned_mark);
-    let current = (compared.panes[1], false, status.name.as_str(), status.mark);
-    let tags = match (compared.layout, compared.showing) {
-        (Layout::Side, _) => vec![pinned, current],
-        (Layout::Blink, Which::Pinned) => vec![pinned],
-        (Layout::Blink, Which::Current) => vec![current],
-    };
+/// As much of the end of `text` as fits, with an ellipsis for what does not: a
+/// path is told from its neighbours by its last steps.
+fn fit_tail(text: &str, room: f32, measure: &dyn Fn(&str) -> f32) -> String {
+    if measure(text) <= room {
+        return text.to_string();
+    }
+    let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    let fits = |start: &usize| measure(&format!("…{}", &text[*start..])) <= room;
+    let first = starts.partition_point(|start| !fits(start));
+    format!("…{}", starts.get(first).map_or("", |start| &text[*start..]))
+}
 
-    for (pane, is_pinned, name, mark) in tags {
-        let at = egui::pos2(pane.left() + 10.0, pane.top() + below_toolbar + 10.0);
-        area(if is_pinned { "tag-pinned" } else { "tag-current" })
-            .fixed_pos(at)
-            .interactable(false)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(crate::theme::panel(ui))
-                    .inner_margin(egui::Margin::symmetric(10, 5))
-                    .corner_radius(crate::theme::PANEL_RADIUS)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if is_pinned {
-                                ui.label(egui::RichText::new("pinned").weak());
-                            }
-                            ui.label(egui::RichText::new(name).strong());
-                            if mark.is_marked() {
-                                separator(ui);
-                                ui.label(mark.name());
-                            }
+/// What a comparison says about its two pictures: a strip over the status line,
+/// which one is where on the first line and how they differ on the second.
+///
+/// Off the pictures (v0.50). The names used to sit in the corners of the panes
+/// and the table of differences over the middle of both, which is to say over
+/// the part that was being compared.
+///
+/// Only what differs is spelled out: two frames of a burst share nearly
+/// everything, and a full table would bury the one line that decides between
+/// them. What they share is named at the end, so "the same ISO" is still an
+/// answer and not a silence. The sizes are beside the names, so they are not
+/// said twice.
+fn comparison_strip(ui: &mut egui::Ui, status: &Status, compared: &Compared) {
+    let panel = egui::Panel::bottom("comparison")
+        .exact_size(STRIP_HEIGHT)
+        .frame(egui::Frame::new().fill(crate::theme::panel(ui)).inner_margin(egui::Margin::symmetric(12, 6)))
+        .show(ui, |ui| {
+            crate::theme::over_photograph(ui);
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            let palette = crate::theme::palette(ui);
+
+            let (first, second) = match (compared.layout, compared.split) {
+                (Layout::Blink, _) => ("pinned", "beside"),
+                (Layout::Side, Split::Across) => ("left, pinned", "right"),
+                (Layout::Side, Split::Down) => ("top, pinned", "bottom"),
+            };
+            // In a blink the letter that is lit is the picture that is up,
+            // which is the only way to tell two nearly identical ones apart —
+            // the case a blink is for.
+            let up = |which| compared.layout == Layout::Side || compared.showing == which;
+            let sides = |ui: &mut egui::Ui, said: Said, name_room: f32| {
+                let font = egui::FontId::new(egui::TextStyle::Monospace.resolve(ui.style()).size, crate::theme::strong_family());
+                let painter = ui.painter().clone();
+                let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), crate::theme::CLEAR).size().x;
+                let side = |ui: &mut egui::Ui, letter, lit, place: &str, name: &str, mark: crate::cull::Mark, size: Option<(u32, u32)>, file: Option<u64>| {
+                    controls::badge(ui, letter, lit);
+                    if said == Said::Everything {
+                        ui.label(egui::RichText::new(place).color(palette.faint));
+                    }
+                    ui.label(monospace(fit_tail(&truncated(name), name_room, &measure)).semibold());
+                    if said != Said::Names {
+                        let mut facts = size.map(|(width, height)| format!("{width}×{height}")).unwrap_or_default();
+                        if let Some(bytes) = file {
+                            facts = format!("{facts} · {}", file_size(bytes));
+                        }
+                        ui.label(monospace(facts).color(palette.dim));
+                    }
+                    if mark.is_marked() {
+                        ui.label(egui::RichText::new(mark.name()).semibold());
+                    }
+                };
+                side(
+                    ui,
+                    "A",
+                    up(Which::Pinned),
+                    first,
+                    &compared.pinned_name,
+                    compared.pinned_mark,
+                    Some(compared.pinned_size),
+                    compared.pinned_file_size,
+                );
+                ui.add_space(12.0);
+                side(ui, "B", up(Which::Current), second, &status.name, status.mark, status.size, status.file_size);
+            };
+            ui.horizontal(|ui| {
+                let room = ui.available_width();
+                let fits = [Said::Everything, Said::NamesAndFacts, Said::Names]
+                    .into_iter()
+                    .find(|&said| width_of(ui, |ui| sides(ui, said, f32::INFINITY)) <= room);
+                match fits {
+                    Some(said) => sides(ui, said, f32::INFINITY),
+                    // Not even the names: they share what is left once all the
+                    // rest is laid out around no names at all.
+                    None => {
+                        let around = width_of(ui, |ui| sides(ui, Said::Names, 0.0));
+                        sides(ui, Said::Names, ((room - around) / 2.0).max(0.0));
+                    }
+                }
+                if compared.layout == Layout::Side && compared.arrangement == Arrangement::Auto {
+                    let why = match compared.split {
+                        Split::Across => "auto: vertical - the pinned frame is larger this way",
+                        Split::Down => "auto: horizontal - the pinned frame is larger this way",
+                    };
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let wide = ui.painter().layout_no_wrap(why.to_owned(), font, palette.accent_2).size().x;
+                    if ui.available_width() > wide + 12.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new(why).color(palette.accent_2));
                         });
-                    });
+                    }
+                }
             });
+            ui.horizontal(|ui| differences_line(ui, &compared.table));
+        });
+    if !compared.table.rows.is_empty() {
+        panel.response.on_hover_ui(|ui| {
+            egui::Grid::new("difference-rows").num_columns(4).spacing(egui::vec2(16.0, 3.0)).show(ui, |ui| {
+                for row in &compared.table.rows {
+                    ui.label(egui::RichText::new(row.label).small().color(crate::theme::palette(ui).faint));
+                    ui.label(monospace(&row.pinned));
+                    ui.label(monospace(&row.current));
+                    ui.label(monospace(row.note.as_deref().unwrap_or_default()));
+                    ui.end_row();
+                }
+            });
+        });
     }
 }
 
-/// How two pictures differ, between them at the bottom of the window.
-///
-/// Only the rows that differ: two frames of a burst share nearly everything,
-/// and a full table would bury the one line that decides between them. What
-/// they share is named on one line underneath, so "the same ISO" is still an
-/// answer and not a silence. The last column says how far apart a value is —
-/// in stops of light for the exposure, in time for the moment — measured from
-/// the pinned picture to the other.
-///
-/// Returns the height it took, for the toasts to stand clear of it.
-fn difference_table(ui: &mut egui::Ui, status: &Status, compared: &Compared) -> f32 {
-    let table = &compared.table;
-    let response = area("differences")
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -ABOVE_STATUS))
-        .interactable(false)
+/// How much of the strip's first line there is room for. The sides go first,
+/// since the letters stand for them, and then the sizes, which the table under
+/// the pointer has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Said {
+    Everything,
+    NamesAndFacts,
+    Names,
+}
+
+/// The fields the strip's first line already says.
+const SAID_BESIDE_THE_NAME: [&str; 2] = ["Size", "File"];
+
+/// How two pictures differ, on one line: as many of the differences as there is
+/// room for, whole, and then what they share.
+fn differences_line(ui: &mut egui::Ui, table: &Table) {
+    let palette = crate::theme::palette(ui);
+    let rows: Vec<_> = table.rows.iter().filter(|row| !SAID_BESIDE_THE_NAME.contains(&row.label)).collect();
+    if rows.is_empty() {
+        ui.label(egui::RichText::new("Nothing the files say tells these two apart").color(palette.faint));
+    }
+    for row in rows {
+        // The unit once, as it is written by hand: "1/1600 → 1/2000 s".
+        let pinned = match (row.pinned.rsplit_once(' '), row.current.rsplit_once(' ')) {
+            (Some((value, unit)), Some((_, same))) if unit == same && !value.contains(' ') => value,
+            _ => &row.pinned,
+        };
+        let words = format!("{pinned} → {}", row.current);
+        let note = row.note.as_deref().unwrap_or_default();
+        let line = |ui: &mut egui::Ui| {
+            ui.label(egui::RichText::new(row.label).color(palette.faint));
+            ui.label(monospace(&words));
+            if !note.is_empty() {
+                ui.label(monospace(note).semibold());
+            }
+            ui.add_space(8.0);
+        };
+        if width_of(ui, line) > ui.available_width() {
+            ui.label(egui::RichText::new("…").color(palette.faint));
+            return;
+        }
+        line(ui);
+    }
+    let same: Vec<String> = table
+        .same
+        .iter()
+        .filter(|label| !SAID_BESIDE_THE_NAME.contains(label))
+        .map(|label| label.to_lowercase())
+        .collect();
+    if !same.is_empty() {
+        let same = egui::RichText::new(format!("same {}", same.join(", "))).color(palette.faint);
+        ui.add(egui::Label::new(same).truncate());
+    }
+}
+
+/// How near an edge the line between two pictures can be put, as a fraction of
+/// the room both have. Nearer, and one of them is a strip nothing can be
+/// compared in.
+pub const DIVIDES: std::ops::RangeInclusive<f32> = 0.2..=0.8;
+
+/// How far one press of an arrow key moves it.
+const NUDGE: f32 = 0.02;
+
+/// The line between two pictures side by side, and the handle that moves it.
+fn divider_handle(ui: &mut egui::Ui, compared: &Compared) -> Option<Request> {
+    if compared.layout != Layout::Side {
+        return None;
+    }
+    let palette = crate::theme::palette(ui);
+    let [first, second] = compared.panes;
+    let both = first.union(second);
+    let across = compared.split == Split::Across;
+    let middle = if across {
+        egui::pos2((first.right() + second.left()) / 2.0, both.center().y)
+    } else {
+        egui::pos2(both.center().x, (first.bottom() + second.top()) / 2.0)
+    };
+    let line = if across {
+        egui::Rect::from_center_size(middle, egui::vec2(2.0, both.height()))
+    } else {
+        egui::Rect::from_center_size(middle, egui::vec2(both.width(), 2.0))
+    };
+    ui.painter().rect_filled(line, 0.0, crate::theme::BETWEEN);
+
+    let size = if across { egui::vec2(24.0, 48.0) } else { egui::vec2(48.0, 24.0) };
+    let handle = egui::Rect::from_center_size(middle, size);
+    area("divider")
+        .fixed_pos(handle.min)
+        .order(egui::Order::Middle)
         .show(ui.ctx(), |ui| {
-            egui::Frame::new()
-                .fill(crate::theme::panel(ui))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .corner_radius(crate::theme::PANEL_RADIUS)
-                .show(ui, |ui| {
-                    if table.rows.is_empty() {
-                        ui.label(egui::RichText::new("Nothing the files say tells these two apart").weak());
+            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+            response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(compared.ratio * 100.0).round(), "Move the divider"));
+            let pill = crate::theme::corner(crate::theme::dowel::radius::LG);
+            let held = response.dragged() || response.has_focus();
+            let edge = if held { palette.accent } else { palette.line_2 };
+            let painter = ui.painter();
+            painter.add(crate::theme::shadow(ui.ctx(), crate::theme::Lift::Raise).as_shape(rect, pill));
+            painter.rect(rect, pill, palette.raise, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+            let grip = if across { egui::vec2(2.0, 20.0) } else { egui::vec2(20.0, 2.0) };
+            painter.rect_filled(egui::Rect::from_center_size(rect.center(), grip), 0.0, palette.dim);
+
+            let cursor = if across {
+                egui::CursorIcon::ResizeHorizontal
+            } else {
+                egui::CursorIcon::ResizeVertical
+            };
+            let response = response.on_hover_cursor(cursor);
+            let wanted = if response.double_clicked() {
+                Some(0.5)
+            } else if response.dragged() {
+                response.interact_pointer_pos().map(|at| {
+                    if across {
+                        (at.x - both.left()) / both.width().max(1.0)
                     } else {
-                        egui::Grid::new("difference-rows").num_columns(4).spacing(egui::vec2(16.0, 3.0)).show(ui, |ui| {
-                            ui.label("");
-                            ui.label(egui::RichText::new(truncated(&compared.pinned_name)).weak());
-                            ui.label(egui::RichText::new(truncated(&status.name)).weak());
-                            ui.label("");
-                            ui.end_row();
-                            for row in &table.rows {
-                                ui.label(egui::RichText::new(row.label).weak());
-                                ui.label(monospace(row.pinned.clone()));
-                                ui.label(monospace(row.current.clone()));
-                                match &row.note {
-                                    Some(note) => ui.label(monospace(note.clone()).strong()),
-                                    None => ui.label(""),
-                                };
-                                ui.end_row();
-                            }
-                        });
+                        (at.y - both.top()) / both.height().max(1.0)
                     }
-                    if !table.same.is_empty() {
-                        let same = table.same.iter().map(|label| label.to_lowercase()).collect::<Vec<_>>().join(", ");
-                        ui.label(egui::RichText::new(format!("same {same}")).weak());
-                    }
-                });
-        });
-    response.response.rect.height() + 8.0
+                })
+            } else if response.has_focus() {
+                // The arrows are the handle's while it has the keyboard, and
+                // not egui's way from one control to the next.
+                let arrows = egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                };
+                ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, arrows));
+                let pressed = |key| ui.input(|input| input.num_presses(key)) as f32;
+                let steps = pressed(egui::Key::ArrowRight) + pressed(egui::Key::ArrowDown) - pressed(egui::Key::ArrowLeft) - pressed(egui::Key::ArrowUp);
+                (steps != 0.0).then_some(compared.ratio + steps * NUDGE)
+            } else {
+                None
+            };
+            wanted
+                .map(|ratio| ratio.clamp(*DIVIDES.start(), *DIVIDES.end()))
+                .filter(|ratio| (ratio - compared.ratio).abs() > f32::EPSILON)
+                .map(Request::Divide)
+        })
+        .inner
 }
 
 /// A name cut to fit a column, keeping its end: a camera's counter and most
@@ -4102,25 +4852,25 @@ fn crop_overlay(ui: &mut egui::Ui, crop: &CropView) -> Option<CropAction> {
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .corner_radius(crate::theme::PANEL_RADIUS)
                 .show(ui, |ui| {
+                    crate::theme::over_photograph(ui);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("{} × {}", crop.size.0, crop.size.1)).strong().monospace());
-                        separator(ui);
+                        ui.label(egui::RichText::new(format!("{} × {}", crop.size.0, crop.size.1)).monospace().semibold());
+                        controls::divider(ui);
 
-                        for ratio in crate::crop::Ratio::ALL {
-                            let chosen = *ratio == crop.ratio;
-                            if ui.selectable_label(chosen, ratio.label()).clicked() {
-                                action = Some(CropAction::Ratio(*ratio));
-                            }
+                        let ratios: Vec<_> = crate::crop::Ratio::ALL.iter().map(|ratio| (*ratio, ratio.label())).collect();
+                        let mut ratio = crop.ratio;
+                        if controls::segmented(ui, "Proportions", &mut ratio, &ratios) {
+                            action = Some(CropAction::Ratio(ratio));
                         }
 
-                        separator(ui);
-                        if ui.button("Reset").clicked() {
+                        controls::divider(ui);
+                        if controls::button(ui, "Reset").clicked() {
                             action = Some(CropAction::Reset);
                         }
-                        if ui.button("Crop").clicked() {
+                        if controls::button(ui, "Crop").clicked() {
                             action = Some(CropAction::Take);
                         }
-                        if ui.button("Cancel").clicked() {
+                        if controls::button(ui, "Cancel").clicked() {
                             action = Some(CropAction::Cancel);
                         }
                     });
@@ -4199,14 +4949,11 @@ fn recent_screen(
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(palette.bg).inner_margin(egui::Margin::symmetric(28, 22)))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Recent").heading().strong());
+            controls::row(ui, |ui| {
+                ui.label(egui::RichText::new("Recent").heading());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button("Open a picture…")
-                        .on_hover_text("Choose one with Windows' own dialog  (Ctrl+O)")
-                        .clicked()
-                    {
+                    let open = controls::button(ui, "Open a picture…");
+                    if controls::tip(open, "Choose one with Windows' own dialog", "Ctrl+O").clicked() {
                         action = Some(RecentAction::Browse);
                     }
                 });
@@ -4222,7 +4969,7 @@ fn recent_screen(
             if recents.tiles.is_empty() {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Nothing here yet").strong());
+                    ui.label(egui::RichText::new("Nothing here yet").semibold());
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("Open a picture, or drop one on this window. The folders you look at will wait for you here.").color(palette.dim),
@@ -4274,6 +5021,10 @@ fn recent_tile(
     let palette = crate::theme::palette(ui);
     let size = egui::vec2(TILE_WIDTH, TILE_PADDING + TILE_PICTURE + TILE_TEXT);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| {
+        let name = format!("{}, {}, {}", tile.folder, tile.name, tile.ago);
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, name)
+    });
     let pointed = response.contains_pointer();
     let corner = crate::theme::corner(crate::theme::dowel::radius::MD);
     let painter = ui.painter_at(rect);
@@ -4340,7 +5091,7 @@ fn recent_tile(
 
     let folder = egui::Rect::from_min_max(text.min, egui::pos2(text.right() - when_width - 8.0, text.top() + line));
     ui.new_child(egui::UiBuilder::new().max_rect(folder).layout(egui::Layout::left_to_right(egui::Align::Center)))
-        .add(egui::Label::new(egui::RichText::new(&tile.folder).strong()).truncate().selectable(false));
+        .add(egui::Label::new(egui::RichText::new(&tile.folder).semibold()).truncate().selectable(false));
     let name = egui::Rect::from_min_max(egui::pos2(text.left(), text.top() + line), text.max);
     ui.new_child(egui::UiBuilder::new().max_rect(name).layout(egui::Layout::top_down(egui::Align::Min)))
         .add(
@@ -4359,18 +5110,12 @@ fn recent_tile(
     // where the hand or the keyboard is: twenty crosses in a grid would be
     // the loudest thing on the screen.
     let cross = egui::Rect::from_min_size(egui::pos2(well.right() - 26.0, well.top() + 4.0), egui::vec2(22.0, 22.0));
-    let forget = ui
-        .interact(cross, response.id.with("forget"), egui::Sense::click())
-        .on_hover_text("Take this folder off the list  (Del)");
+    let forget = ui.interact(cross, response.id.with("forget"), egui::Sense::click());
+    forget.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Take {} off the list (Del)", tile.folder)));
+    let forget = controls::tip(forget, "Take this folder off the list", "Del");
     if pointed || selected || forget.hovered() {
         painter.rect_filled(cross, crate::theme::corner(crate::theme::dowel::radius::XS), crate::theme::panel(ui));
-        painter.text(
-            cross.center(),
-            egui::Align2::CENTER_CENTER,
-            "×",
-            egui::TextStyle::Body.resolve(ui.style()),
-            if forget.hovered() { palette.text } else { palette.dim },
-        );
+        crate::icons::paint(ui, Icon::Close, 14.0, cross, if forget.hovered() { palette.text } else { palette.dim });
     }
 
     let asked = if forget.clicked() {
@@ -4404,8 +5149,9 @@ fn area(name: &'static str) -> egui::Area {
     egui::Area::new(egui::Id::unique(name)).fade_in(false)
 }
 
+/// The dot between two facts on a line.
 fn separator(ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new("·").weak());
+    ui.label(egui::RichText::new("·").color(crate::theme::palette(ui).faint));
 }
 
 fn monospace(text: impl Into<String>) -> egui::RichText {
@@ -4415,7 +5161,7 @@ fn monospace(text: impl Into<String>) -> egui::RichText {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn saving_box(stem: &str, target: crate::export::Target) -> Saving {
@@ -4480,6 +5226,8 @@ mod tests {
         Status {
             name: "photo.jpg".into(),
             position: Some((3, 12)),
+            order: Some(Order::default()),
+            filed: true,
             size: Some((4000, 3000)),
             format: Some(Format::Jpeg),
             depth: Some(Depth::Eight),
@@ -5076,6 +5824,7 @@ mod tests {
         let now = Instant::now();
         let toast = Toast {
             text: "path copied".into(),
+            about: None,
             raised: now,
         };
 
@@ -5150,21 +5899,12 @@ mod tests {
         action
     }
 
-    /// Where the first toolbar button ends up, found by walking across the
-    /// strip rather than assuming a pixel: egui decides the widths.
+    /// Where a toolbar button ends up in the window `press` lays out: where a
+    /// screen reader is told it is, since what it shows is a drawing.
     fn find_button(interface: &mut Interface, wanted: Action) -> egui::Pos2 {
-        // The whole strip, not just its left-hand end: the state buttons and
-        // the full-screen control lay out from the right.
-        for x in 4..896 {
-            let at = egui::pos2(x as f32, TOOLBAR_HEIGHT / 2.0);
-            // egui needs the frame before the click to have the widget in the
-            // same place, so each probe is a move followed by a press.
-            press(interface, at, false);
-            if press(interface, at, true) == Some(wanted) {
-                return at;
-            }
-        }
-        panic!("no button on the toolbar asked for {wanted:?}");
+        let name = tool_for(&status(), wanted).name();
+        let seen = settled_at(interface, &status(), 900.0);
+        seen.on_bar(&name).unwrap_or_else(|| panic!("{name:?} is not on the bar")).rect.center()
     }
 
     #[test]
@@ -5464,127 +6204,117 @@ mod tests {
         assert!(interface.changed(&status()), "closing the panel went unnoticed");
     }
 
-    /// One frame of the settings dialog, optionally clicking somewhere.
-    ///
-    /// Returns whether the dialog reported an edit, and leaves the config
-    /// carrying whatever the click did to it.
-    fn settings_frame(interface: &mut Interface, config: &mut Config, at: Option<egui::Pos2>) -> bool {
-        let mut events = Vec::new();
-        if let Some(at) = at {
-            events.push(egui::Event::PointerMoved(at));
-            for pressed in [true, false] {
-                events.push(egui::Event::PointerButton {
-                    pos: at,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                });
-            }
+    /// The settings, open at a section, over settings that are kept.
+    struct Settings {
+        interface: Interface,
+        config: Config,
+        size: egui::Vec2,
+    }
+
+    impl Settings {
+        fn open(section: Section) -> Self {
+            let mut interface = Interface::new(Appearance::default());
+            interface.toggle_settings();
+            interface.section = section;
+            let mut settings = Self {
+                interface,
+                config: Config::default(),
+                size: egui::vec2(900.0, 700.0),
+            };
+            // egui places a window on the frame after it first lays it out, so
+            // a click on the very first frame would land where nothing is yet.
+            settings.look();
+            settings.interface.take_owed_frame();
+            settings
         }
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
-            events,
-            ..Default::default()
-        };
-        let (mut output, _, edited) = interface.layout(raw, &status(), config, Instant::now());
-        output.textures_delta.clear();
-        edited
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Seen {
+            frame_with(&mut self.interface, &status(), &mut self.config, self.size, events)
+        }
+
+        /// The dialog as it settles.
+        fn look(&mut self) -> Seen {
+            self.frame(Vec::new());
+            self.frame(Vec::new())
+        }
+
+        fn click(&mut self, at: egui::Pos2) -> Seen {
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![egui::Event::PointerMoved(at), button_event(at, true), button_event(at, false)])
+        }
+
+        /// Press the control a screen reader is told of by this name.
+        fn press(&mut self, name: &str) -> Seen {
+            let seen = self.look();
+            let place = seen
+                .control(name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the settings have no {name:?}: {:?}",
+                        seen.controls.iter().map(|told| &told.name).collect::<Vec<_>>()
+                    )
+                })
+                .rect;
+            self.click(place.center())
+        }
     }
 
     /// The dialog is reachable and its controls change the settings: a
     /// settings page whose switches are painted but wired to nothing would
-    /// pass every test that only asked whether it rendered.
+    /// pass every test that only asked whether it rendered. Every section has
+    /// something in it that is pressed here and comes out in the settings.
     #[test]
-    fn a_control_in_the_settings_actually_changes_a_setting() {
-        let mut interface = Interface::new(Appearance::default());
-        interface.toggle_settings();
-        let mut config = Config::default();
-
-        // Two settled frames first: egui places a window on the frame after
-        // it first lays it out, so a click on the very first frame lands
-        // where nothing is yet.
-        settings_frame(&mut interface, &mut config, None);
-        settings_frame(&mut interface, &mut config, None);
-
-        let before = config.clone();
-        let mut edited = false;
-        // The dialog is centred in a 900x600 window; walk its area rather
-        // than assume a pixel, since egui decides the widths.
-        'search: for y in (140..460).step_by(4) {
-            for x in (280..620).step_by(4) {
-                let at = egui::pos2(x as f32, y as f32);
-                settings_frame(&mut interface, &mut config, None);
-                if settings_frame(&mut interface, &mut config, Some(at)) {
-                    edited = true;
-                    break 'search;
-                }
-            }
+    fn a_control_in_every_section_changes_its_setting() {
+        type Changed = fn(&Config) -> bool;
+        let pressed: [(Section, &str, Changed); 7] = [
+            (Section::Gestures, "next image", |config| {
+                config.gestures.wheel != Config::default().gestures.wheel
+            }),
+            (Section::Appearance, "always", |config| config.appearance.toolbar == Chrome::Always),
+            (Section::Opening, "size", |config| config.behaviour.order.key == SortKey::Size),
+            (Section::Tools, "hex", |config| config.tools.units != Config::default().tools.units),
+            (Section::Updates, "Keep nitid up to date", |config| config.updates == Updates::Off),
+            (Section::Opening, "descending", |config| config.behaviour.order.descending),
+            (Section::Appearance, "never", |config| config.appearance.toolbar == Chrome::Never),
+        ];
+        for (section, control, changed) in pressed {
+            let mut settings = Settings::open(section);
+            assert!(!changed(&settings.config), "{control:?} is set to begin with, so this proves nothing");
+            let seen = settings.press(control);
+            assert!(seen.edited, "pressing {control:?} in {section:?} reported no change");
+            assert!(changed(&settings.config), "pressing {control:?} in {section:?} changed something else");
         }
-
-        assert!(edited, "nothing in the settings dialog reported a change");
-        assert_ne!(config, before, "the dialog reported an edit that changed no setting");
     }
 
-    /// One frame of the dialog at `size`, and what it laid out.
-    fn settings_shapes(interface: &mut Interface, config: &mut Config, size: egui::Vec2, click: Option<egui::Pos2>) -> (Vec<egui::epaint::ClippedShape>, bool) {
-        let mut events = Vec::new();
-        if let Some(at) = click {
-            events.push(egui::Event::PointerMoved(at));
-            for pressed in [true, false] {
-                events.push(egui::Event::PointerButton {
-                    pos: at,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                });
-            }
-        }
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-            events,
-            ..Default::default()
-        };
-        let (mut output, _, edited) = interface.layout(raw, &status(), config, Instant::now());
-        output.textures_delta.clear();
-        (output.shapes, edited)
-    }
-
-    /// Where the words are on screen, read from what was laid out.
-    fn where_it_says(shapes: &[egui::epaint::ClippedShape], words: &str) -> Option<egui::Rect> {
-        shapes.iter().find_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) if text.galley.job.text.contains(words) => Some(text.visual_bounding_rect()),
-            _ => None,
-        })
-    }
-
-    /// The Updates page's one control flips the one setting. A switch for
+    /// The Updates page's one switch flips the one setting. A switch for
     /// reaching the network that was painted and wired to nothing would be
     /// worse than having none.
     #[test]
     fn the_updates_page_switches_updates() {
-        let mut interface = Interface::new(Appearance::default());
-        interface.toggle_settings();
-        interface.section = Section::Updates;
-        let mut config = Config::default();
-        assert_eq!(config.updates, Updates::Automatic);
-        let size = egui::vec2(900.0, 600.0);
+        let mut settings = Settings::open(Section::Updates);
+        assert_eq!(settings.config.updates, Updates::Automatic);
+        // The words answer as much as the box beside them does.
+        let words = settings.look().says("Keep nitid up to date").expect("the page shows no switch");
 
-        let mut shapes = Vec::new();
-        for _ in 0..3 {
-            shapes = settings_shapes(&mut interface, &mut config, size, None).0;
-        }
-        let switch = where_it_says(&shapes, "Keep nitid up to date").expect("the page shows no switch");
-
-        let (_, edited) = settings_shapes(&mut interface, &mut config, size, Some(switch.center()));
-        assert!(edited, "clicking the switch reported no change");
-        assert_eq!(config.updates, Updates::Off, "the switch did not switch updates off");
-        let mut back = config.clone();
+        assert!(settings.click(words.center()).edited, "clicking the switch reported no change");
+        assert_eq!(settings.config.updates, Updates::Off, "the switch did not switch updates off");
+        let mut back = settings.config.clone();
         back.updates = Updates::Automatic;
         assert_eq!(back, Config::default(), "the switch changed something else as well");
 
-        settings_shapes(&mut interface, &mut config, size, None);
-        settings_shapes(&mut interface, &mut config, size, Some(switch.center()));
-        assert_eq!(config.updates, Updates::Automatic, "the switch did not switch updates back on");
+        settings.click(words.center());
+        assert_eq!(settings.config.updates, Updates::Automatic, "the switch did not switch updates back on");
+    }
+
+    /// The button beside it asks once, and changes no setting.
+    #[test]
+    fn the_updates_page_can_be_asked_to_look_now() {
+        let mut settings = Settings::open(Section::Updates);
+        assert!(!settings.interface.take_check_updates());
+        assert!(!settings.press("Check for updates").edited);
+        assert!(settings.interface.take_check_updates(), "the button asked for nothing");
+        assert!(!settings.interface.take_check_updates(), "one press asked twice");
+        assert_eq!(settings.config, Config::default());
     }
 
     /// The sentences that say what leaves the machine are no use cut off, so
@@ -5593,29 +6323,19 @@ mod tests {
     /// smallest window the viewer can reasonably be.
     #[test]
     fn the_updates_page_fits() {
-        let mut interface = Interface::new(Appearance::default());
-        interface.toggle_settings();
-        interface.section = Section::Updates;
-        interface.set_update_status(Some(
+        let mut settings = Settings::open(Section::Updates);
+        settings.interface.set_update_status(Some(
             "This is v0.42.0. The last update did not go through: the new copy did not work there, and the old one was put back".to_string(),
         ));
-        let size = egui::vec2(800.0, 600.0);
-        let mut config = Config::default();
-        let mut shapes = Vec::new();
-        for _ in 0..3 {
-            shapes = settings_shapes(&mut interface, &mut config, size, None).0;
-        }
-
-        // The dialog's frame is the largest thing painted.
-        let dialog = shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect) => Some(rect.rect),
-                _ => None,
-            })
-            .max_by(|a, b| a.area().total_cmp(&b.area()))
-            .expect("the dialog has a frame");
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        settings.size = egui::vec2(800.0, 600.0);
+        settings.look();
+        let seen = settings.look();
+        let dialog = settings
+            .interface
+            .context()
+            .memory(|memory| memory.area_rect(egui::Id::unique("settings")))
+            .expect("the dialog is up");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, settings.size);
         assert!(screen.contains_rect(dialog), "the dialog {dialog:?} leaves the window");
 
         // The page's own words: the status line behind the dialog is not its
@@ -5623,11 +6343,29 @@ mod tests {
         for words in [
             "Keep nitid up to date",
             "no picture or file name ever leaves this machine",
-            "still does it once",
+            "nitid asks nobody anything until you do",
             "did not go through",
         ] {
-            let bounds = where_it_says(&shapes, words).unwrap_or_else(|| panic!("the page does not say `{words}`"));
+            let bounds = seen.says(words).unwrap_or_else(|| panic!("the page does not say `{words}`"));
             assert!(dialog.expand(1.0).contains_rect(bounds), "`{words}` at {bounds:?} leaves the dialog {dialog:?}");
+        }
+    }
+
+    /// The settings fit whatever window they are opened in: smaller than they
+    /// would like, they are as large as the window lets them be, with the list
+    /// of sections and the cross still in it.
+    #[test]
+    fn the_settings_fit_a_small_window() {
+        for size in [egui::vec2(900.0, 700.0), egui::vec2(640.0, 480.0), egui::vec2(560.0, 360.0)] {
+            let mut settings = Settings::open(Section::Opening);
+            settings.size = size;
+            settings.look();
+            let seen = settings.look();
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for name in ["Close settings (Esc)", "Gestures", "Files"] {
+                let place = seen.control(name).unwrap_or_else(|| panic!("no {name:?} in a window of {size:?}")).rect;
+                assert!(window.contains_rect(place), "{name:?} at {place:?} is off a window of {size:?}");
+            }
         }
     }
 
@@ -5635,53 +6373,81 @@ mod tests {
     /// are only editable while they are on screen.
     #[test]
     fn a_closed_settings_dialog_changes_nothing() {
-        let mut interface = Interface::new(Appearance::default());
-        let mut config = Config::default();
-        settings_frame(&mut interface, &mut config, None);
-
-        let before = config.clone();
-        for y in (140..460).step_by(8) {
-            for x in (280..620).step_by(8) {
-                settings_frame(&mut interface, &mut config, Some(egui::pos2(x as f32, y as f32)));
-            }
+        let mut settings = Settings::open(Section::Opening);
+        let controls = settings.look().controls;
+        settings.interface.close_settings();
+        settings.look();
+        assert!(controls.len() > 20, "only {} places to click were found", controls.len());
+        for told in controls {
+            settings.click(told.rect.center());
         }
-        assert_eq!(config, before, "a closed dialog changed the settings");
+        assert_eq!(settings.config, Config::default(), "a closed dialog changed the settings");
     }
 
     /// The cross in the title bar puts the dialog away. Esc is not the only
     /// way out: a dialog whose only exit is a key is one people hunt for an
     /// exit from, which is what the owner found on the first cut.
+    ///
+    /// And pressing it leaves a frame owed. The press happens inside the
+    /// layout that still draws the dialog, so the frame without it has to be
+    /// asked for. Without this the window stayed on screen until the pointer
+    /// moved — the owner found it, and the key path did not show it because a
+    /// keypress asks for a frame anyway.
     #[test]
-    fn the_close_button_puts_the_settings_away() {
-        let mut interface = Interface::new(Appearance::default());
-        interface.toggle_settings();
-        let mut config = Config::default();
+    fn the_cross_puts_the_settings_away_and_asks_for_the_frame_without_them() {
+        let mut settings = Settings::open(Section::Gestures);
+        assert!(settings.interface.settings_shown(), "the dialog was not up to begin with");
+        settings.look();
+        settings.interface.take_owed_frame();
 
-        // Settled frames first: egui places a window on the frame after it
-        // first lays it out, so the cross is not where it will be until then.
-        settings_frame(&mut interface, &mut config, None);
-        settings_frame(&mut interface, &mut config, None);
-        assert!(interface.settings_shown(), "the dialog was not up to begin with");
-
-        // The cross sits at the top-right of the window, which is centred in
-        // a 900x600 screen. Walk the corner rather than assume a pixel.
-        // The window is 470 points wide and centred, so its title bar runs to
-        // about x=670; the cross sits at that end of it.
-        let mut found = None;
-        'search: for y in (118..150).step_by(2) {
-            for x in (600..700).step_by(2) {
-                settings_frame(&mut interface, &mut config, Some(egui::pos2(x as f32, y as f32)));
-                if !interface.settings_shown() {
-                    found = Some((x, y));
-                    break 'search;
-                }
-            }
-        }
-
+        settings.press("Close settings (Esc)");
+        assert!(!settings.interface.settings_shown(), "the cross did not close the settings");
         assert!(
-            !interface.settings_shown(),
-            "no close button in the dialog's top-right corner; found: {found:?}"
+            settings.interface.take_owed_frame(),
+            "the cross closed the dialog without asking for the frame that leaves it out, so it would \
+             stay on screen until something else woke the loop"
         );
+    }
+
+    /// Every other box and sheet has a cross too, and it puts away what it is
+    /// on.
+    #[test]
+    fn every_sheet_has_a_cross_that_works() {
+        let mut keys = Interface::new(Appearance::default());
+        keys.toggle_keys();
+        let mut passport = Interface::new(Appearance::default());
+        passport.toggle_passport();
+        let mut asking = Interface::new(Appearance::default());
+        asking.begin_rename("photo.jpg");
+        let mut saving = Interface::new(Appearance::default());
+        saving.begin_save("photo.jpg", false, false);
+        let mut explained = status();
+        explained.passport = Some(Passport {
+            source: Some("Display P3".into()),
+            display: Some("sRGB".into()),
+            converting: true,
+            distance: 0.1,
+            caveat: None,
+            codes: None,
+        });
+
+        type Shown = fn(&Interface) -> bool;
+        let sheets: [(&str, Interface, Shown); 4] = [
+            ("Close the list (Esc)", keys, |interface| interface.keys_shown),
+            ("Close (Esc)", passport, Interface::passport_shown),
+            ("Close and change nothing (Esc)", asking, Interface::typing),
+            ("Close without saving (Esc)", saving, Interface::saving),
+        ];
+        for (cross, mut interface, shown) in sheets {
+            let status = if cross == "Close (Esc)" { &explained } else { &status() };
+            let seen = settled_at(&mut interface, status, 900.0);
+            let place = seen.control(cross).unwrap_or_else(|| panic!("no {cross:?}")).rect;
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+            assert!(window.contains_rect(place), "{cross:?} is off the window, at {place:?}");
+            assert!(shown(&interface), "{cross:?} is on nothing");
+            click_at(&mut interface, status, 900.0, place.center());
+            assert!(!shown(&interface), "{cross:?} at {place:?} closed nothing");
+        }
     }
 
     /// A window is fully drawn on the frame it appears, not faded in over
@@ -5755,39 +6521,6 @@ mod tests {
         picking.picking = true;
         picking.reading = Some(converted_reading());
         painted(|_| {}, picking, "eyedropper");
-    }
-
-    /// Pressing the cross leaves a frame owed.
-    ///
-    /// The press happens inside the layout that still draws the dialog, so
-    /// the frame without it has to be asked for. Without this the window
-    /// stayed on screen until the pointer moved — the owner found it, and the
-    /// key path did not show it because a keypress asks for a frame anyway.
-    #[test]
-    fn closing_by_the_cross_asks_for_the_frame_that_drops_it() {
-        let mut interface = Interface::new(Appearance::default());
-        interface.toggle_settings();
-        let mut config = Config::default();
-
-        settings_frame(&mut interface, &mut config, None);
-        settings_frame(&mut interface, &mut config, None);
-        // Any debt from opening is not what this is measuring.
-        interface.take_owed_frame();
-
-        'search: for y in (118..150).step_by(2) {
-            for x in (600..700).step_by(2) {
-                settings_frame(&mut interface, &mut config, Some(egui::pos2(x as f32, y as f32)));
-                if !interface.settings_shown() {
-                    break 'search;
-                }
-            }
-        }
-        assert!(!interface.settings_shown(), "the cross was never found");
-
-        assert!(
-            interface.take_owed_frame(),
-            "the cross closed the dialog without asking for the frame that leaves it out, so it would           stay on screen until something else woke the loop"
-        );
     }
 
     /// A panel opened by a toolbar button is drawn in full without any further
@@ -6220,37 +6953,17 @@ mod tests {
     /// itself has to be asked for.
     #[test]
     fn every_section_can_be_reached_from_the_list() {
-        let mut interface = Interface::new(Appearance::default());
-        interface.toggle_settings();
-        let mut config = Config::default();
-        settings_frame(&mut interface, &mut config, None);
-        settings_frame(&mut interface, &mut config, None);
-        // Any debt from opening is not what this is measuring.
-        interface.take_owed_frame();
-
-        let mut seen = std::collections::BTreeSet::new();
-        // The list sits at the left of a window centred in 900x600.
-        for y in (120..400).step_by(2) {
-            for x in (230..340).step_by(4) {
-                let before = interface.section;
-                settings_frame(&mut interface, &mut config, Some(egui::pos2(x as f32, y as f32)));
-                seen.insert(format!("{:?}", interface.section));
-                let owed = interface.take_owed_frame();
-                if interface.section != before {
-                    assert!(
-                        owed,
-                        "choosing {:?} in the list did not ask for the frame that lights it, so the old name would stay lit until something else woke the loop",
-                        interface.section,
-                    );
-                }
-            }
-        }
-
         for section in Section::ALL {
+            let elsewhere = if section == Section::Tools { Section::Updates } else { Section::Tools };
+            let mut settings = Settings::open(elsewhere);
+            settings.press(section.name());
+            assert_eq!(settings.interface.section, section, "{section:?} was not reached from the list");
             assert!(
-                seen.contains(&format!("{section:?}")),
-                "{section:?} was never selected by clicking the list; reached: {seen:?}"
+                settings.interface.take_owed_frame(),
+                "choosing {section:?} in the list did not ask for the frame that lights it, so the old name would stay lit until something else woke the loop"
             );
+            let row = settings.look().control(section.name()).cloned().expect("the list is up");
+            assert_eq!((row.role, row.on), (egui::Role::Tab, Some(true)), "{section:?} is not said to be the one shown");
         }
     }
 
@@ -6301,22 +7014,121 @@ mod tests {
     /// the laptop of the line, is 853 logical points across.
     const NARROW: f32 = 853.0;
 
-    /// One frame `width` points across, with these events: every text it drew
-    /// and where, and what it asked for.
-    fn frame_at(interface: &mut Interface, status: &Status, width: f32, events: Vec<egui::Event>) -> (Vec<(String, egui::Rect)>, Option<Action>) {
+    /// A control as a screen reader is told of it: what it is called, what it
+    /// is, where it is and how it stands. It is also how a test finds one, now
+    /// that what a button shows is a drawing.
+    #[derive(Clone, Debug)]
+    struct Told {
+        name: String,
+        role: egui::Role,
+        rect: egui::Rect,
+        enabled: bool,
+        on: Option<bool>,
+    }
+
+    /// One frame: the controls in it, the words, and what it asked for.
+    struct Seen {
+        controls: Vec<Told>,
+        texts: Vec<(String, egui::Rect)>,
+        action: Option<Action>,
+        request: Option<Request>,
+        /// Whether a setting was changed.
+        edited: bool,
+        /// What the control that has the keyboard is called.
+        focused: Option<String>,
+        /// Whether egui wants another frame at once, as the viewer asks it.
+        unfinished: bool,
+    }
+
+    impl Seen {
+        fn control(&self, name: &str) -> Option<&Told> {
+            use egui::Role::{Label, TextRun};
+            self.controls.iter().find(|told| told.name == name && !matches!(told.role, Label | TextRun))
+        }
+
+        /// A button on the bar, if it is there.
+        fn on_bar(&self, name: &str) -> Option<&Told> {
+            self.control(name).filter(|told| told.rect.center().y < TOOLBAR_HEIGHT)
+        }
+
+        /// A line of whatever menu is open.
+        fn in_menu(&self, name: &str) -> Option<&Told> {
+            use egui::Role::{MenuItem, MenuItemCheckBox, MenuItemRadio};
+            self.controls
+                .iter()
+                .find(|told| told.name == name && matches!(told.role, MenuItem | MenuItemCheckBox | MenuItemRadio))
+        }
+
+        /// Where the words are, if they are on screen.
+        fn says(&self, words: &str) -> Option<egui::Rect> {
+            self.texts.iter().find(|(text, _)| text.contains(words)).map(|(_, rect)| *rect)
+        }
+    }
+
+    /// One frame `width` points across, with these events.
+    fn frame_at(interface: &mut Interface, status: &Status, width: f32, events: Vec<egui::Event>) -> Seen {
+        frame_with(interface, status, &mut Config::default(), egui::vec2(width, 600.0), events)
+    }
+
+    /// The same, over settings that are kept and in a window of any size.
+    fn frame_with(interface: &mut Interface, status: &Status, config: &mut Config, size: egui::Vec2, events: Vec<egui::Event>) -> Seen {
+        interface.context().enable_accesskit();
         let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
             ..Default::default()
         };
-        let (mut output, action, _) = interface.layout(raw, status, &mut Config::default(), Instant::now());
+        let (mut output, action, edited) = interface.layout(raw, status, config, Instant::now());
+        let unfinished = output.viewport_output.values().any(|viewport| viewport.repaint_delay.is_zero());
         output.textures_delta.clear();
         let mut texts = Vec::new();
-        for shape in &output.shapes {
-            collect_rects(&shape.shape, &mut texts);
+        for clipped in &output.shapes {
+            collect_rects(&clipped.shape, &mut texts);
         }
+        let update = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("the frame said nothing to a screen reader");
+        let focused = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == update.focus)
+            .and_then(|(_, node)| node.label().map(str::to_string));
+        let controls = told(&update);
         drop(interface.context().tessellate(output.shapes, 1.0));
-        (texts, action)
+        Seen {
+            controls,
+            texts,
+            action,
+            request: interface.take_request(),
+            edited,
+            focused,
+            unfinished,
+        }
+    }
+
+    /// The controls of the tree a frame hands to a screen reader.
+    ///
+    /// In reading order: egui hands them over in none, and of two choices with
+    /// one word on them a test means the first.
+    fn told(update: &egui::accesskit::TreeUpdate) -> Vec<Told> {
+        let mut told: Vec<Told> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                let bounds = node.bounds()?;
+                Some(Told {
+                    name: node.label().or(node.value())?.to_string(),
+                    role: node.role(),
+                    rect: egui::Rect::from_min_max(egui::pos2(bounds.x0 as f32, bounds.y0 as f32), egui::pos2(bounds.x1 as f32, bounds.y1 as f32)),
+                    enabled: !node.is_disabled(),
+                    on: node.toggled().map(|toggled| toggled == egui::accesskit::Toggled::True),
+                })
+            })
+            .collect();
+        told.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()).then(a.rect.left().total_cmp(&b.rect.left())));
+        told
     }
 
     fn collect_rects(shape: &egui::Shape, into: &mut Vec<(String, egui::Rect)>) {
@@ -6327,62 +7139,70 @@ mod tests {
         }
     }
 
-    /// The bar as it settles at `width`, with egui's pointer over the picture
-    /// so that nothing on the bar is hovered: what it drew and where.
-    fn settled_at(interface: &mut Interface, status: &Status, width: f32) -> Vec<(String, egui::Rect)> {
-        frame_at(interface, status, width, vec![egui::Event::PointerMoved(egui::pos2(width / 2.0, 300.0))]);
-        frame_at(interface, status, width, Vec::new()).0
+    /// The window as it settles at `width`, with egui's pointer over the
+    /// picture so that nothing on the bar is hovered.
+    fn settled_at(interface: &mut Interface, status: &Status, width: f32) -> Seen {
+        let away = vec![egui::Event::PointerMoved(egui::pos2(width / 2.0, 300.0))];
+        let mut seen = frame_at(interface, status, width, away);
+        // As many frames as egui asks for, which is how the viewer decides.
+        for _ in 0..8 {
+            if !seen.unfinished {
+                break;
+            }
+            seen = frame_at(interface, status, width, Vec::new());
+        }
+        seen
+    }
+
+    fn button_event(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
     }
 
     /// A click at `at`, with the pointer arriving a frame ahead of the press
     /// the way a hand does: egui answers a click on a widget it already has
     /// under the pointer.
-    fn click_at(interface: &mut Interface, status: &Status, width: f32, at: egui::Pos2) -> Option<Action> {
+    fn click_at(interface: &mut Interface, status: &Status, width: f32, at: egui::Pos2) -> Seen {
         frame_at(interface, status, width, vec![egui::Event::PointerMoved(at)]);
-        let press = |pressed| egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        frame_at(interface, status, width, vec![egui::Event::PointerMoved(at), press(true), press(false)]).1
+        let click = vec![egui::Event::PointerMoved(at), button_event(at, true), button_event(at, false)];
+        frame_at(interface, status, width, click)
     }
 
-    /// The bar's line of text, found by the name, which is always on it.
-    ///
-    /// Not `TOOLBAR_HEIGHT`: that is the band the pointer brings the bar down
-    /// in, deeper than the bar itself, and the menu starts inside it.
-    fn bar_line(texts: &[(String, egui::Rect)]) -> egui::Rect {
-        texts
-            .iter()
-            .find(|(text, rect)| text == "nitid" && rect.top() < TOOLBAR_HEIGHT)
-            .map(|(_, rect)| *rect)
-            .expect("the name is on the bar")
+    /// The bar's button for an action.
+    fn tool_for(status: &Status, wanted: Action) -> Tool {
+        toolbar_groups(status, false, false)
+            .into_iter()
+            .flat_map(|group| group.tools)
+            .find(|tool| tool.asks == Asked::Action(wanted))
+            .unwrap_or_else(|| panic!("the toolbar has no button for {wanted:?}"))
     }
 
-    /// Where a label was drawn on the bar, if it was.
-    fn on_bar(texts: &[(String, egui::Rect)], label: &str) -> Option<egui::Rect> {
-        let line = bar_line(texts);
-        texts
+    /// What every button of the bar says it does, and what it asks for: for
+    /// the test that holds the key in the words against the key of the action.
+    pub(crate) fn hints() -> Vec<(&'static str, Action)> {
+        written(&status())
             .iter()
-            .find(|(text, rect)| text == label && (rect.center().y - line.center().y).abs() < line.height())
-            .map(|(_, rect)| *rect)
+            .filter_map(|tool| match tool.asks {
+                Asked::Action(action) => Some((tool.hint, action)),
+                Asked::Request(_) => None,
+            })
+            .collect()
     }
 
-    /// Where a label was drawn under the bar and above the status line — in
-    /// the menu — if it was.
-    fn in_menu(texts: &[(String, egui::Rect)], label: &str) -> Option<egui::Rect> {
-        let line = bar_line(texts);
-        // The status line starts with the picture's name.
-        let floor = texts
-            .iter()
-            .filter(|(text, _)| text == "photo.jpg")
-            .map(|(_, rect)| rect.top())
-            .fold(f32::INFINITY, f32::min);
-        texts
-            .iter()
-            .find(|(text, rect)| text == label && rect.top() > line.bottom() + line.height() / 2.0 && rect.bottom() < floor)
-            .map(|(_, rect)| *rect)
+    /// Every button the bar is written with.
+    fn written(status: &Status) -> Vec<Tool> {
+        toolbar_groups(status, false, false).into_iter().flat_map(|group| group.tools).collect()
+    }
+
+    /// An interface with its bar down.
+    fn with_the_bar() -> Interface {
+        let mut interface = Interface::new(Appearance::default());
+        interface.follow_pointer(Some((400.0, 10.0)));
+        interface
     }
 
     /// How a button was reached.
@@ -6395,41 +7215,41 @@ mod tests {
     /// Press the button for `wanted` the way a hand would at `width`: on the
     /// bar if it is there, through the menu if it is not.
     fn reach(status: &Status, width: f32, wanted: Action) -> Reached {
-        let label = toolbar_groups(status, false, false)
-            .into_iter()
-            .flatten()
-            .find(|tool| tool.action == wanted)
-            .unwrap_or_else(|| panic!("the toolbar has no button for {wanted:?}"))
-            .label;
-        let mut interface = Interface::new(Appearance::default());
-        interface.follow_pointer(Some((width / 2.0, 10.0)));
-        let texts = settled_at(&mut interface, status, width);
+        let tool = tool_for(status, wanted);
+        let mut interface = with_the_bar();
+        let seen = settled_at(&mut interface, status, width);
 
-        if let Some(button) = on_bar(&texts, label) {
+        if let Some(button) = seen.on_bar(&tool.name()) {
             assert_eq!(
-                click_at(&mut interface, status, width, button.center()),
+                click_at(&mut interface, status, width, button.rect.center()).action,
                 Some(wanted),
-                "{label:?} is drawn on the bar, but pressing it did not ask for {wanted:?}"
+                "{:?} is drawn on the bar, but pressing it did not ask for {wanted:?}",
+                tool.label
             );
             return Reached::Bar;
         }
 
-        let more = on_bar(&texts, MORE).unwrap_or_else(|| panic!("{label:?} is not on the bar, and there is no menu to look for it in"));
+        let more = seen
+            .on_bar(MORE)
+            .unwrap_or_else(|| panic!("{:?} is not on the bar, and there is no menu to look for it in", tool.label));
         assert_eq!(
-            click_at(&mut interface, status, width, more.center()),
+            click_at(&mut interface, status, width, more.rect.center()).action,
             None,
             "opening the menu asked for something"
         );
         assert!(interface.menu_open(), "pressing {MORE:?} did not open the menu");
         // Measured on the frame it opens, placed on the next.
-        let (texts, _) = frame_at(&mut interface, status, width, Vec::new());
-        let item = in_menu(&texts, label).unwrap_or_else(|| panic!("{label:?} is neither on the bar nor in its menu"));
+        let seen = frame_at(&mut interface, status, width, Vec::new());
+        let item = seen
+            .in_menu(tool.label)
+            .unwrap_or_else(|| panic!("{:?} is neither on the bar nor in its menu", tool.label));
         assert_eq!(
-            click_at(&mut interface, status, width, item.center()),
+            click_at(&mut interface, status, width, item.rect.center()).action,
             Some(wanted),
-            "{label:?} is in the menu, but choosing it did not ask for {wanted:?}"
+            "{:?} is in the menu, but choosing it did not ask for {wanted:?}",
+            tool.label
         );
-        assert!(!interface.menu_open(), "the menu stayed open after {label:?} was chosen from it");
+        assert!(!interface.menu_open(), "the menu stayed open after {:?} was chosen from it", tool.label);
         Reached::Menu
     }
 
@@ -6444,7 +7264,13 @@ mod tests {
     #[test]
     fn every_toolbar_action_is_reachable() {
         let status = status();
-        let actions: Vec<Action> = toolbar_groups(&status, false, false).iter().flatten().map(|tool| tool.action).collect();
+        let actions: Vec<Action> = written(&status)
+            .iter()
+            .map(|tool| match tool.asks {
+                Asked::Action(action) => action,
+                Asked::Request(request) => panic!("{request:?} is on the bar of one picture"),
+            })
+            .collect();
         for wanted in [Action::Slideshow, Action::Shuffle, Action::Display, Action::Print] {
             assert!(actions.contains(&wanted), "the toolbar has no button for {wanted:?}");
         }
@@ -6474,21 +7300,23 @@ mod tests {
     fn no_button_runs_under_the_name() {
         let mut status = status();
         status.path = Some(PathBuf::from("/photos/2026/iceland/falls-at-dawn.jpg"));
+        let names: Vec<String> = written(&status).iter().map(Tool::name).chain([MORE.to_string()]).collect();
         let groups = toolbar_groups(&status, false, false);
-        let labels: Vec<&str> = groups.iter().flatten().map(|tool| tool.label).chain([MORE]).collect();
-        let pinned: Vec<&str> = groups.last().expect("the window's controls").iter().map(|tool| tool.label).collect();
+        let pinned: Vec<String> = groups.last().expect("the window's controls").tools.iter().map(Tool::name).collect();
         for width in [360.0, 480.0, 640.0, NARROW, 1024.0, 1280.0, 1600.0] {
-            let mut interface = Interface::new(Appearance::default());
-            interface.follow_pointer(Some((width / 2.0, 10.0)));
-            let texts = settled_at(&mut interface, &status, width);
+            let mut interface = with_the_bar();
+            let seen = settled_at(&mut interface, &status, width);
 
-            let name = on_bar(&texts, "nitid").unwrap_or_else(|| panic!("no name on the bar at {width} points"));
-            assert!(name.left() >= 0.0, "at {width} points the name was pushed off the window, to {}", name.left());
-            let leftmost = texts
+            let (_, name) = seen
+                .texts
                 .iter()
-                .filter(|(text, rect)| rect.center().y < TOOLBAR_HEIGHT && labels.contains(&text.as_str()))
-                .map(|(_, rect)| rect.left())
-                .fold(f32::INFINITY, f32::min);
+                .find(|(text, rect)| text == "nitid" && rect.top() < TOOLBAR_HEIGHT)
+                .unwrap_or_else(|| panic!("no name on the bar at {width} points"));
+            assert!(name.left() >= 0.0, "at {width} points the name was pushed off the window, to {}", name.left());
+            let buttons: Vec<&Told> = names.iter().filter_map(|name| seen.on_bar(name)).collect();
+            let leftmost = buttons.iter().map(|told| told.rect.left()).fold(f32::INFINITY, f32::min);
+            let rightmost = buttons.iter().map(|told| told.rect.right()).fold(0.0, f32::max);
+            assert!(rightmost <= width, "at {width} points a button ends at {rightmost}, off the window");
             assert!(
                 leftmost >= name.right(),
                 "at {width} points a button starts at {leftmost}, under the name, which ends at {}",
@@ -6496,7 +7324,8 @@ mod tests {
             );
             // The trail gives way to the buttons rather than running on under
             // them, and on a wide window it is there to give way at all.
-            let trail: Vec<&(String, egui::Rect)> = texts
+            let trail: Vec<&(String, egui::Rect)> = seen
+                .texts
                 .iter()
                 .filter(|(text, rect)| (rect.center().y - name.center().y).abs() < name.height() && text.contains("falls-at-dawn"))
                 .collect();
@@ -6510,8 +7339,101 @@ mod tests {
             if width >= 1600.0 {
                 assert!(!trail.is_empty(), "no trail at {width} points, where there is room for one");
             }
-            for label in &pinned {
-                assert!(on_bar(&texts, label).is_some(), "at {width} points {label:?} left the bar");
+            for name in &pinned {
+                assert!(seen.on_bar(name).is_some(), "at {width} points {name:?} left the bar");
+            }
+        }
+    }
+
+    /// However narrow the window, the trail is beside the name and clear of the
+    /// buttons, or not there.
+    #[test]
+    fn the_trail_is_never_drawn_over_the_bar() {
+        let mut status = status();
+        status.path = Some(["Photos", "Kennedy birds", "white-ibis.jpg"].iter().collect());
+        let mut interface = with_the_bar();
+        let mut trails = 0;
+        for width in (300..1700).step_by(20) {
+            let width = width as f32;
+            let seen = settled_at(&mut interface, &status, width);
+            let words: Vec<_> = seen.texts.iter().filter(|(_, rect)| rect.bottom() < TOOLBAR_HEIGHT).collect();
+            let Some((trail, at)) = words.iter().find(|(word, _)| word.contains("ibis") || word.contains('…')) else {
+                continue;
+            };
+            trails += 1;
+            for (word, rect) in words.iter().filter(|(word, _)| word != trail) {
+                assert!(!at.shrink(0.5).intersects(*rect), "{trail:?} is drawn over {word:?} in a window {width} wide");
+            }
+            for told in seen
+                .controls
+                .iter()
+                .filter(|told| told.role == egui::Role::Button && told.rect.bottom() < TOOLBAR_HEIGHT)
+            {
+                assert!(
+                    !at.shrink(0.5).intersects(told.rect),
+                    "{trail:?} is drawn over {:?} in a window {width} wide",
+                    told.name
+                );
+            }
+        }
+        assert!(trails > 10, "the trail was hardly ever there: {trails}");
+    }
+
+    /// However narrow the window, no word along the bottom of it is drawn over
+    /// another or past the window's edge: what does not fit is left out.
+    #[test]
+    fn nothing_along_the_bottom_is_drawn_over_anything_else() {
+        let mut status = comparing(Layout::Side, Which::Current);
+        status.name = "a-morning-over-the-ridge-0413.jpg".into();
+        (status.locked, status.following, status.hdr) = (true, true, true);
+        status.colour = Some("Display P3".into());
+        let mut interface = Interface::new(Appearance::default());
+        let mut shown = Vec::new();
+        for width in (300..1500).step_by(60) {
+            let width = width as f32;
+            let seen = settled_at(&mut interface, &status, width);
+            let bottom = 600.0 - STATUS_HEIGHT - STRIP_HEIGHT;
+            let words: Vec<_> = seen.texts.iter().filter(|(_, rect)| rect.center().y > bottom).collect();
+            for (index, (word, rect)) in words.iter().enumerate() {
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= width,
+                    "{word:?} runs out of a window {width} wide: {rect}"
+                );
+                for (other, beside) in &words[index + 1..] {
+                    let over = rect.shrink(0.5).intersect(beside.shrink(0.5));
+                    assert!(!over.is_positive(), "{word:?} is drawn over {other:?} in a window {width} wide");
+                }
+            }
+            let line = |word: &str| words.iter().any(|(said, rect)| rect.center().y > 600.0 - STATUS_HEIGHT && said.contains(word));
+            assert!(
+                line("0413.jpg") && line("%"),
+                "a window {width} wide does not say what is open and how large: {words:?}"
+            );
+            shown.push(words.len());
+        }
+        assert!(shown.first() < shown.last(), "a wide window says no more than a narrow one: {shown:?}");
+        assert!(shown.is_sorted(), "a wider window said less: {shown:?}");
+    }
+
+    /// The settings are never wider than the window: their own cross was past
+    /// the edge of a narrow one.
+    #[test]
+    fn the_settings_fit_a_narrow_window() {
+        for section in Section::ALL {
+            let mut settings = Settings::open(section);
+            for width in [400.0, 480.0, 560.0, 640.0, 900.0] {
+                settings.size = egui::vec2(width, 420.0);
+                settings.look();
+                let seen = settings.look();
+                assert!(seen.control("Close settings (Esc)").is_some(), "{} has no cross at {width}", section.name());
+                // An empty field has a text with nothing in it, which is nowhere.
+                for (word, rect) in seen.texts.iter().filter(|(word, _)| !word.is_empty()) {
+                    assert!(
+                        rect.left() >= 0.0 && rect.right() <= width,
+                        "{}: {word:?} runs out of a window {width} wide: {rect}",
+                        section.name()
+                    );
+                }
             }
         }
     }
@@ -6520,13 +7442,41 @@ mod tests {
     #[test]
     fn a_wide_window_has_no_menu() {
         let status = status();
-        let mut interface = Interface::new(Appearance::default());
-        interface.follow_pointer(Some((800.0, 10.0)));
-        let texts = settled_at(&mut interface, &status, 1600.0);
-        assert!(on_bar(&texts, MORE).is_none(), "a menu at 1600 points, where everything fits");
-        for tool in toolbar_groups(&status, false, false).iter().flatten() {
-            assert!(on_bar(&texts, tool.label).is_some(), "{:?} is not on a bar with room for it", tool.label);
+        for width in [1280.0, 1600.0] {
+            let seen = settled_at(&mut with_the_bar(), &status, width);
+            assert!(seen.on_bar(MORE).is_none(), "a menu at {width} points, where everything fits");
+            for tool in written(&status) {
+                assert!(seen.on_bar(&tool.name()).is_some(), "{:?} is not on a bar {width} wide", tool.label);
+            }
         }
+    }
+
+    /// A button that is a drawing says what it is to somebody who cannot see
+    /// it, whether it can be pressed, and whether what it stands for is on.
+    #[test]
+    fn a_screen_reader_is_told_what_every_button_is_and_how_it_stands() {
+        let mut status = status();
+        status.locked = true;
+        let seen = settled_at(&mut with_the_bar(), &status, 1600.0);
+        for tool in written(&status) {
+            let told = seen.on_bar(&tool.name()).unwrap_or_else(|| panic!("{:?} is not told of", tool.label));
+            assert_eq!(
+                (told.role, told.enabled, told.on),
+                (egui::Role::Button, tool.enabled, tool.on),
+                "{:?}",
+                tool.label
+            );
+        }
+        let on = |name: &str| seen.on_bar(name).and_then(|told| told.on);
+        assert_eq!(on("Hold the framing across a step (L)"), Some(true), "the lock that is on is not said to be");
+        assert_eq!(on("Keep this one; again to take the mark off (P)"), Some(false));
+
+        // With one picture there is nowhere to step, and that is said too.
+        status.position = None;
+        let seen = settled_at(&mut with_the_bar(), &status, 1600.0);
+        assert!(!seen.on_bar("Next image (→)").expect("the step button").enabled);
+        // The mark is the way home, and a picture on its own is not a name.
+        assert_eq!(seen.on_bar("The pictures looked at lately (O)").map(|told| told.role), Some(egui::Role::Button));
     }
 
     /// Groups leave the bar whole and from the end, the menu takes their
@@ -6549,58 +7499,27 @@ mod tests {
         assert_eq!(groups_that_fit(&[], 2.0, 5.0, 100.0), 0, "an empty bar keeps nothing");
     }
 
-    /// The backdrop button keeps the width of its widest label, so the bar
-    /// does not move under the pointer as `B` walks the backdrops — and the
-    /// menu takes the same groups whatever is behind the picture.
+    /// The bar does not move under the pointer whatever is switched on: a
+    /// state is a colour, and never a longer word.
     #[test]
-    fn the_bar_keeps_its_shape_whatever_the_backdrop() {
-        let first_button = |backdrop: Option<&'static str>| {
-            let mut status = status();
-            status.backdrop = backdrop;
-            let mut interface = Interface::new(Appearance::default());
-            interface.follow_pointer(Some((700.0, 10.0)));
-            let texts = settled_at(&mut interface, &status, 1600.0);
-            on_bar(&texts, "◀").expect("the back button").left()
+    fn the_bar_keeps_its_shape_whatever_is_on() {
+        let places = |status: &Status| -> Vec<egui::Rect> {
+            let seen = settled_at(&mut with_the_bar(), status, 1600.0);
+            written(status)
+                .iter()
+                .map(|tool| seen.on_bar(&tool.name()).expect("a wide bar holds it").rect)
+                .collect()
         };
-        let scene = first_button(None);
+        let plain = places(&status());
         for backdrop in ["checker", "black", "white"] {
-            assert_eq!(first_button(Some(backdrop)), scene, "the bar moved when the backdrop became {backdrop}");
+            let changed = Status {
+                backdrop: Some(backdrop),
+                locked: true,
+                mark: crate::cull::Mark::Keep,
+                ..status()
+            };
+            assert_eq!(places(&changed), plain, "the bar moved when the backdrop became {backdrop}");
         }
-    }
-
-    /// Every label on the bar can be drawn by the fonts the interface carries.
-    ///
-    /// egui 0.37 moved its emoji faces behind a feature of their own, and from
-    /// v0.40 the full-screen and settings buttons were two empty boxes — the
-    /// two buttons that never leave the bar, because they are where a lost
-    /// person looks. Found by a screenshot in v0.46, not by a test.
-    #[test]
-    fn every_label_on_the_bar_has_its_glyphs() {
-        let status = status();
-        let mut interface = Interface::new(Appearance::default());
-        interface.follow_pointer(Some((400.0, 10.0)));
-        settled_at(&mut interface, &status, 1600.0);
-        let font = egui::TextStyle::Button.resolve(&interface.context().global_style());
-        let labels = toolbar_groups(&status, false, false)
-            .iter()
-            .flatten()
-            .map(|tool| tool.label)
-            .chain(BACKDROPS)
-            .chain([MORE])
-            .collect::<Vec<_>>();
-        for label in labels {
-            assert!(
-                interface.context().fonts_mut(|fonts| fonts.has_glyphs(&font, label)),
-                "{label:?} would be drawn as a box: no font the interface carries has it"
-            );
-        }
-    }
-
-    /// The labels the backdrop button keeps room for are the ones it wears.
-    #[test]
-    fn the_backdrop_button_keeps_room_for_every_label_it_wears() {
-        let worn: Vec<&str> = crate::gpu::Backdrop::ALL.iter().map(|backdrop| backdrop.name().unwrap_or(SCENE)).collect();
-        assert_eq!(worn, BACKDROPS);
     }
 
     /// The menu hangs from the bar, so the bar stays while the hand is down
@@ -6608,10 +7527,8 @@ mod tests {
     #[test]
     fn the_toolbar_stays_while_its_menu_is_open() {
         let status = status();
-        let mut interface = Interface::new(Appearance::default());
-        interface.follow_pointer(Some((400.0, 10.0)));
-        let texts = settled_at(&mut interface, &status, NARROW);
-        let more = on_bar(&texts, MORE).expect("a menu at 853 points");
+        let mut interface = with_the_bar();
+        let more = settled_at(&mut interface, &status, NARROW).on_bar(MORE).expect("a menu at 853 points").rect;
         click_at(&mut interface, &status, NARROW, more.center());
         assert!(interface.menu_open(), "pressing {MORE:?} did not open the menu");
 
@@ -6635,19 +7552,17 @@ mod tests {
     #[test]
     fn the_bar_goes_when_its_menu_closes_below_it() {
         let status = status();
-        let mut interface = Interface::new(Appearance::default());
-        interface.follow_pointer(Some((400.0, 10.0)));
-        let texts = settled_at(&mut interface, &status, NARROW);
-        let more = on_bar(&texts, MORE).expect("a menu at 853 points");
+        let mut interface = with_the_bar();
+        let more = settled_at(&mut interface, &status, NARROW).on_bar(MORE).expect("a menu at 853 points").rect;
         click_at(&mut interface, &status, NARROW, more.center());
-        let (texts, _) = frame_at(&mut interface, &status, NARROW, Vec::new());
-        let print = in_menu(&texts, "Print").expect("printing is in the menu at 853 points");
+        let seen = frame_at(&mut interface, &status, NARROW, Vec::new());
+        let print = seen.in_menu("Print").expect("printing is in the menu at 853 points").rect;
         assert!(print.center().y > TOOLBAR_REVEAL, "the item is not below the bar, so this proves nothing");
 
         interface.follow_pointer(Some((print.center().x, print.center().y)));
         assert!(interface.toolbar_shown, "the bar went while the hand was in its menu");
         interface.take_owed_frame();
-        assert_eq!(click_at(&mut interface, &status, NARROW, print.center()), Some(Action::Print));
+        assert_eq!(click_at(&mut interface, &status, NARROW, print.center()).action, Some(Action::Print));
         assert!(!interface.toolbar_shown, "the bar stayed down over the picture after the menu closed");
         assert!(interface.take_owed_frame(), "the frame without the menu was not asked for");
     }
@@ -6710,83 +7625,6 @@ mod tests {
         }
     }
 
-    /// Every text shape one layout with the toolbar up draws, with where its
-    /// left edge landed. The second of two frames, for the reason
-    /// `words_on_screen` gives.
-    fn toolbar_texts(interface: &mut Interface, status: &Status, events: Vec<egui::Event>) -> Vec<(String, f32)> {
-        fn walk(shape: &egui::Shape, into: &mut Vec<(String, f32)>) {
-            match shape {
-                egui::Shape::Text(text) => into.push((text.galley.text().to_string(), text.pos.x)),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
-                _ => {}
-            }
-        }
-        let mut texts = Vec::new();
-        for frame in 0..2 {
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 600.0))),
-                // The pointer arrives a frame ahead of any press, the way a
-                // hand does: egui answers a click on a widget it already has
-                // under the pointer.
-                events: if frame == 1 {
-                    events.clone()
-                } else {
-                    events.iter().filter(|event| matches!(event, egui::Event::PointerMoved(_))).cloned().collect()
-                },
-                ..Default::default()
-            };
-            let (mut output, _, _) = interface.layout(raw, status, &mut Config::default(), Instant::now());
-            output.textures_delta.clear();
-            if frame == 1 {
-                for shape in &output.shapes {
-                    walk(&shape.shape, &mut texts);
-                }
-            }
-            drop(interface.context().tessellate(output.shapes, 1.0));
-        }
-        texts
-    }
-
-    /// The same, returning what the press asked for too.
-    fn toolbar_press(interface: &mut Interface, status: &Status, events: Vec<egui::Event>) -> (Vec<(String, f32)>, Option<Action>) {
-        let moved: Vec<egui::Event> = events.iter().filter(|event| matches!(event, egui::Event::PointerMoved(_))).cloned().collect();
-        let raw = |events| egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 600.0))),
-            events,
-            ..Default::default()
-        };
-        let (mut output, _, _) = interface.layout(raw(moved), status, &mut Config::default(), Instant::now());
-        output.textures_delta.clear();
-        drop(interface.context().tessellate(output.shapes, 1.0));
-
-        let (mut output, action, _) = interface.layout(raw(events), status, &mut Config::default(), Instant::now());
-        output.textures_delta.clear();
-        let mut texts = Vec::new();
-        for shape in &output.shapes {
-            collect_positions(&shape.shape, &mut texts);
-        }
-        drop(interface.context().tessellate(output.shapes, 1.0));
-        (texts, action)
-    }
-
-    fn collect_positions(shape: &egui::Shape, into: &mut Vec<(String, f32)>) {
-        match shape {
-            egui::Shape::Text(text) => into.push((text.galley.text().to_string(), text.pos.x)),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_positions(shape, into)),
-            _ => {}
-        }
-    }
-
-    /// Where a label was drawn, as a point on the toolbar's middle line.
-    fn drawn_at(texts: &[(String, f32)], label: &str) -> egui::Pos2 {
-        let x = texts
-            .iter()
-            .find(|(text, _)| text == label)
-            .map(|(_, x)| *x)
-            .unwrap_or_else(|| panic!("the toolbar did not draw {label:?}"));
-        egui::pos2(x, TOOLBAR_HEIGHT / 2.0)
-    }
-
     /// The toolbar reads in the order it is written: each group left to
     /// right as listed, and the groups themselves in their listed order.
     /// Written as a chain of calls into a right-to-left layout, every group
@@ -6796,18 +7634,16 @@ mod tests {
     #[test]
     fn the_toolbar_reads_in_the_order_it_is_written() {
         let status = status();
-        let mut interface = Interface::new(Appearance::default());
-        interface.follow_pointer(Some((400.0, 10.0)));
-        let texts = toolbar_texts(&mut interface, &status, Vec::new());
-
-        let written: Vec<&'static str> = toolbar_groups(&status, false, false).iter().flatten().map(|tool| tool.label).collect();
+        let seen = settled_at(&mut with_the_bar(), &status, 1400.0);
+        let written = written(&status);
         assert!(written.len() >= 20, "only {} buttons were read from the list", written.len());
         for pair in written.windows(2) {
+            let [first, second] = [&pair[0], &pair[1]].map(|tool| seen.on_bar(&tool.name()).expect("a wide bar holds it").rect);
             assert!(
-                drawn_at(&texts, pair[0]).x < drawn_at(&texts, pair[1]).x,
-                "{:?} is written before {:?} but drawn after it",
-                pair[0],
-                pair[1]
+                first.right() <= second.left(),
+                "{:?} is written before {:?} but does not end before it starts",
+                pair[0].label,
+                pair[1].label
             );
         }
     }
@@ -6816,39 +7652,154 @@ mod tests {
     /// drawn only while no button to their left had been pressed, so in the
     /// frame of a click they vanished and every button shifted by their width.
     #[test]
-    fn the_separators_stay_on_the_frame_a_button_is_pressed() {
-        let separators = |texts: &[(String, f32)]| texts.iter().filter(|(text, _)| text == "·").count();
+    fn nothing_moves_on_the_frame_a_button_is_pressed() {
+        let status = status();
+        let mut interface = with_the_bar();
+        let places = |seen: &Seen| -> Vec<egui::Rect> {
+            written(&status)
+                .iter()
+                .map(|tool| seen.on_bar(&tool.name()).expect("a wide bar holds it").rect)
+                .collect()
+        };
+        let before = places(&settled_at(&mut interface, &status, 1400.0));
+        // The first button, so everything else is drawn after the press.
+        let pressed = click_at(&mut interface, &status, 1400.0, before[0].center());
+        assert_eq!(pressed.action, Some(Action::Previous), "the press did not land, so this proves nothing");
+        assert_eq!(places(&pressed), before, "the frame carrying a press drew the bar elsewhere");
+    }
+
+    /// Open the menu of the picture at the middle of the window, as the right
+    /// button does, and show it settled.
+    fn picture_menu(interface: &mut Interface, status: &Status) -> Seen {
+        interface.open_context_menu((100.0, 100.0));
+        frame_at(interface, status, 900.0, Vec::new());
+        frame_at(interface, status, 900.0, Vec::new())
+    }
+
+    /// Every line of the picture's menu asks for what it says, and puts the
+    /// menu away.
+    #[test]
+    fn a_line_of_the_pictures_menu_does_what_it_says() {
+        let status = status();
+        for (line, action, request) in [
+            ("Show in Explorer", None, Some(Request::ShowInExplorer)),
+            ("Copy image", None, Some(Request::CopyPicture)),
+            ("Copy as path", None, Some(Request::CopyPath)),
+            ("Compare with next", Some(Action::Compare), None),
+            ("Set as desktop picture", None, Some(Request::Wallpaper)),
+            ("Delete", None, Some(Request::Delete)),
+        ] {
+            let mut interface = Interface::new(Appearance::default());
+            let seen = picture_menu(&mut interface, &status);
+            let place = seen.in_menu(line).unwrap_or_else(|| panic!("the menu has no {line:?}")).rect;
+            let asked = click_at(&mut interface, &status, 900.0, place.center());
+            assert_eq!((asked.action, asked.request), (action, request), "{line:?}");
+            assert!(!interface.menu_open(), "the menu stayed after {line:?}");
+        }
+    }
+
+    /// The two lines that open a menu of their own hold what they promise: the
+    /// programs that are set, by name, and the orders.
+    #[test]
+    fn the_pictures_menu_opens_the_programs_and_the_orders() {
         let status = status();
         let mut interface = Interface::new(Appearance::default());
-        interface.follow_pointer(Some((400.0, 10.0)));
-        let texts = toolbar_texts(&mut interface, &status, Vec::new());
-        let still = separators(&texts);
-        assert!(still >= toolbar_groups(&status, false, false).len() - 1, "the bar drew {still} separators");
+        for (line, inside, asked) in [
+            ("Open with", "Choose a program…", Request::ChooseProgram),
+            ("Sort order", "Size", Request::Sort(Order::by(SortKey::Size))),
+        ] {
+            let place = picture_menu(&mut interface, &status).in_menu(line).expect(line).rect;
+            click_at(&mut interface, &status, 900.0, place.center());
+            let seen = frame_at(&mut interface, &status, 900.0, Vec::new());
+            let item = seen.in_menu(inside).unwrap_or_else(|| panic!("{line:?} did not open on {inside:?}")).rect;
+            assert!(item.left() > place.left(), "the menu of {line:?} opened over the one it came from");
+            assert_eq!(click_at(&mut interface, &status, 900.0, item.center()).request, Some(asked));
+            assert!(!interface.menu_open(), "choosing {inside:?} left the menu up");
+        }
+    }
 
-        // The rightmost button, so every separator is to its left: laid out
-        // right to left, those are the ones drawn after the press, which the
-        // old chain skipped once something had been pressed.
-        let at = drawn_at(&texts, "?") + egui::vec2(3.0, 0.0);
-        let click = vec![
-            egui::Event::PointerMoved(at),
-            egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-            egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ];
-        let mut pressed = Interface::new(Appearance::default());
-        pressed.follow_pointer(Some((400.0, 10.0)));
-        let (texts, action) = toolbar_press(&mut pressed, &status, click);
-        assert_eq!(action, Some(Action::Keys), "the press did not land on the button, so this proves nothing");
-        assert_eq!(separators(&texts), still, "the frame carrying a press drew a different number of separators");
+    /// A picture that is not a file has nothing to show in Explorer or to
+    /// delete, and a picture alone in its folder nothing to sort or compare.
+    /// The lines are there and dead, so the menu keeps its shape.
+    #[test]
+    fn the_pictures_menu_greys_what_cannot_be_done() {
+        let live = |status: &Status, line: &str| {
+            let seen = picture_menu(&mut Interface::new(Appearance::default()), status);
+            seen.in_menu(line).unwrap_or_else(|| panic!("the menu has no {line:?}")).enabled
+        };
+        let pasted = Status {
+            filed: false,
+            position: None,
+            order: None,
+            ..status()
+        };
+        for line in ["Open with", "Show in Explorer", "Copy as path", "Delete", "Sort order", "Compare with next"] {
+            assert!(live(&status(), line), "{line:?} is dead over a file in a folder");
+            assert!(!live(&pasted, line), "{line:?} is live over a picture that was pasted");
+        }
+        assert!(live(&pasted, "Copy image"), "a pasted picture can still be copied");
+    }
+
+    /// The count opens the order, with the one in use ticked; choosing another
+    /// asks for it the way round a person expects of it, and the box stays for
+    /// the next thought.
+    #[test]
+    fn the_count_opens_the_order_of_the_pictures() {
+        let mut status = status();
+        let mut interface = Interface::new(Appearance::default());
+        let count = settled_at(&mut interface, &status, 900.0)
+            .control("3 of 12. Sort order (A)")
+            .expect("the count")
+            .rect;
+        click_at(&mut interface, &status, 900.0, count.center());
+        assert!(interface.menu_open(), "pressing the count opened nothing");
+        let seen = frame_at(&mut interface, &status, 900.0, Vec::new());
+        let ticked = |seen: &Seen| -> Vec<String> {
+            seen.controls
+                .iter()
+                .filter(|told| told.role == egui::Role::MenuItemRadio && told.on == Some(true))
+                .map(|told| told.name.clone())
+                .collect()
+        };
+        assert_eq!(ticked(&seen), [Order::default().key.label()]);
+
+        let line = seen.in_menu("Date modified").expect("the order by date").rect;
+        let wanted = Order::by(SortKey::Modified);
+        assert_eq!(click_at(&mut interface, &status, 900.0, line.center()).request, Some(Request::Sort(wanted)));
+        assert!(interface.menu_open(), "the box went before the direction could be chosen");
+
+        status.order = Some(wanted);
+        let seen = frame_at(&mut interface, &status, 900.0, Vec::new());
+        assert_eq!(ticked(&seen), ["Date modified"], "the box does not show the order that was chosen");
+        let other = if wanted.descending { "Ascending" } else { "Descending" };
+        let way = seen.control(other).expect("the other way round").rect;
+        assert_eq!(
+            click_at(&mut interface, &status, 900.0, way.center()).request,
+            Some(Request::Sort(wanted.reversed()))
+        );
+        // A line that is taken already asks for nothing.
+        let line = frame_at(&mut interface, &status, 900.0, Vec::new())
+            .in_menu("Date modified")
+            .expect("still up")
+            .rect;
+        assert_eq!(click_at(&mut interface, &status, 900.0, line.center()).request, None);
+    }
+
+    /// The pointer is the interface's over the bars and a menu, and the
+    /// picture's elsewhere: the viewer asks before it takes a press or the
+    /// wheel for the picture.
+    #[test]
+    fn a_press_on_the_bars_is_the_interfaces_and_on_the_picture_is_not() {
+        let status = status();
+        let mut interface = with_the_bar();
+        let mut claimed = |at| {
+            frame_at(&mut interface, &status, 900.0, vec![egui::Event::PointerMoved(at)]);
+            frame_at(&mut interface, &status, 900.0, Vec::new());
+            interface.context().egui_wants_pointer_input()
+        };
+        assert!(claimed(egui::pos2(300.0, 20.0)), "the toolbar let a press through to the picture");
+        assert!(claimed(egui::pos2(300.0, 590.0)), "the status line let a press through to the picture");
+        assert!(!claimed(egui::pos2(300.0, 300.0)), "a press on the picture was taken from it");
     }
 
     /// A status with a comparison up: two frames of a burst, the right one a
@@ -6859,12 +7810,17 @@ mod tests {
         status.compared = Some(Compared {
             layout,
             panes: [
-                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(448.0, 600.0)),
-                egui::Rect::from_min_size(egui::pos2(452.0, 0.0), egui::vec2(448.0, 600.0)),
+                egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(448.0, 476.0)),
+                egui::Rect::from_min_size(egui::pos2(452.0, 40.0), egui::vec2(448.0, 476.0)),
             ],
             showing,
             pinned_name: "burst-0412.jpg".into(),
             pinned_mark: crate::cull::Mark::Keep,
+            pinned_size: (4000, 3000),
+            pinned_file_size: Some(3_500_000),
+            arrangement: Arrangement::Auto,
+            split: Split::Across,
+            ratio: 0.5,
             table: Table {
                 rows: vec![crate::compare::Row {
                     label: "Exposure",
@@ -6872,46 +7828,181 @@ mod tests {
                     current: "1/500 s".into(),
                     note: Some("\u{2212}1 EV".into()),
                 }],
-                same: vec!["Camera", "ISO"],
+                same: vec!["Camera", "ISO", "Size"],
             },
         });
         status
     }
 
     /// Side by side, both pictures are named and the pinned one says so; the
-    /// table shows what differs, by how much, and what is shared.
+    /// line under them says what differs, by how much, and what is shared —
+    /// but not twice what is beside the names already.
     #[test]
     fn a_comparison_names_both_pictures_and_what_tells_them_apart() {
-        let said = words_on_screen(&comparing(Layout::Side, Which::Current));
+        let status = comparing(Layout::Side, Which::Current);
+        let seen = settled_at(&mut Interface::new(Appearance::default()), &status, 1400.0);
         for expected in [
-            "pinned",
+            "left, pinned",
             "burst-0412.jpg",
+            "4000×3000 · 3.3 MB",
+            "right",
             "burst-0413.jpg",
             "side by side",
             "Exposure",
-            "1/250 s",
-            "1/500 s",
+            "1/250 → 1/500 s",
             "\u{2212}1 EV",
             "same camera, iso",
+            "auto: vertical - the pinned frame is larger this way",
+            crate::cull::Mark::Keep.name(),
         ] {
-            assert!(said.contains(expected), "the comparison did not show {expected:?}: {said}");
+            assert!(seen.says(expected).is_some(), "the comparison did not show {expected:?}: {:?}", seen.texts);
         }
-        assert!(said.contains(crate::cull::Mark::Keep.name()), "the pinned picture's mark was not shown: {said}");
+        assert!(seen.says("same camera, iso, size").is_none(), "the size is said beside the names and again");
     }
 
-    /// A blink shows one picture at a time, and the one tag follows it: two
-    /// nearly identical frames can only be told apart by it.
+    /// Nothing is said over the pictures: every word of a comparison is in the
+    /// bars around them, whichever way they are split.
     #[test]
-    fn a_blink_names_the_picture_that_is_up() {
-        let pinned_up = words_on_screen(&comparing(Layout::Blink, Which::Pinned));
-        assert!(pinned_up.contains("pinned") && pinned_up.contains("burst-0412.jpg"), "{pinned_up}");
-        assert!(pinned_up.contains("blinking"), "the status line did not say it is blinking: {pinned_up}");
+    fn a_comparison_says_nothing_over_the_pictures() {
+        for split in [Split::Across, Split::Down] {
+            let mut status = comparing(Layout::Side, Which::Current);
+            let compared = status.compared.as_mut().expect("a comparison");
+            compared.split = split;
+            let pictures = compared.panes[0].union(compared.panes[1]);
+            let mut interface = Interface::new(Appearance::default());
+            interface.hold_toolbar(true);
+            let (top, bottom) = interface.taken_by_comparison();
+            assert_eq!(
+                (pictures.top(), pictures.bottom()),
+                (top, 600.0 - bottom),
+                "the panes of the fixture are not where the viewer puts them"
+            );
+            for (text, place) in settled_at(&mut interface, &status, 900.0).texts {
+                assert!(!place.intersects(pictures.shrink(1.0)), "{text:?} is over the pictures, at {place:?}");
+            }
+        }
+    }
 
-        let current_up = words_on_screen(&comparing(Layout::Blink, Which::Current));
-        assert!(
-            !current_up.contains("pinned"),
-            "the tag named the pinned picture while the other was up: {current_up}"
-        );
+    /// A blink shows one picture at a time, and the letter that is lit follows
+    /// it: two nearly identical frames can only be told apart by it.
+    #[test]
+    fn a_blink_lights_the_letter_of_the_picture_that_is_up() {
+        let lit = |showing| {
+            let status = comparing(Layout::Blink, showing);
+            let mut interface = Interface::new(Appearance::default());
+            settled_at(&mut interface, &status, 900.0);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
+                ..Default::default()
+            };
+            let (mut output, _, _) = interface.layout(raw, &status, &mut Config::default(), Instant::now());
+            output.textures_delta.clear();
+            let accent = crate::theme::palette_of(interface.context()).accent_2;
+            let letters: Vec<String> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.job.sections.iter().any(|section| section.format.color == accent) => {
+                        Some(text.galley.text().to_string())
+                    }
+                    _ => None,
+                })
+                .filter(|text| ["A", "B"].contains(&text.as_str()))
+                .collect();
+            drop(interface.context().tessellate(output.shapes, 1.0));
+            letters
+        };
+        assert_eq!(lit(Which::Pinned), ["A"]);
+        assert_eq!(lit(Which::Current), ["B"]);
+
+        let said = words_on_screen(&comparing(Layout::Blink, Which::Pinned));
+        assert!(said.contains("blinking"), "the status line did not say it is blinking: {said}");
+    }
+
+    /// Side by side, the bar offers the ways to split, says which one is in
+    /// use, and asks for another when it is pressed. One picture has no such
+    /// question, and neither has a blink.
+    #[test]
+    fn the_bar_offers_the_ways_to_split() {
+        let offered = [
+            ("Split: vertical, side by side", Arrangement::Vertical),
+            ("Split: horizontal, one above the other", Arrangement::Horizontal),
+            ("Split: whichever way shows the pictures larger", Arrangement::Auto),
+        ];
+        let status = comparing(Layout::Side, Which::Current);
+        for (name, arrangement) in offered {
+            let mut interface = with_the_bar();
+            let seen = settled_at(&mut interface, &status, 1600.0);
+            let choice = seen.on_bar(name).unwrap_or_else(|| panic!("no {name:?} on the bar"));
+            assert_eq!(
+                (choice.role, choice.on),
+                (egui::Role::RadioButton, Some(arrangement == Arrangement::Auto)),
+                "{name:?}"
+            );
+            let asked = click_at(&mut interface, &status, 1600.0, choice.rect.center()).request;
+            assert_eq!(asked, (arrangement != Arrangement::Auto).then_some(Request::Arrange(arrangement)), "{name:?}");
+        }
+        for other in [super::tests::status(), comparing(Layout::Blink, Which::Current)] {
+            let seen = settled_at(&mut with_the_bar(), &other, 1600.0);
+            assert!(seen.on_bar(offered[0].0).is_none(), "a split was offered where nothing is split");
+        }
+    }
+
+    /// The line between the two is moved by hand, by the arrows, and put back
+    /// by a double click; and never so near an edge that one of the pictures
+    /// is gone.
+    #[test]
+    fn the_line_between_two_pictures_can_be_moved() {
+        let mut status = comparing(Layout::Side, Which::Current);
+        let mut interface = Interface::new(Appearance::default());
+        let handle = settled_at(&mut interface, &status, 900.0).control("Move the divider").expect("a handle").rect;
+        assert!((handle.center().x - 450.0).abs() < 1.0, "the handle is not on the line: {handle:?}");
+
+        // Dragged a third of the way across, then past the edge.
+        frame_at(&mut interface, &status, 900.0, vec![egui::Event::PointerMoved(handle.center())]);
+        frame_at(&mut interface, &status, 900.0, vec![button_event(handle.center(), true)]);
+        let mut drag = |x| frame_at(&mut interface, &status, 900.0, vec![egui::Event::PointerMoved(egui::pos2(x, 300.0))]).request;
+        match drag(300.0) {
+            Some(Request::Divide(ratio)) => assert!((ratio - 1.0 / 3.0).abs() < 0.01, "a third of the way across gave {ratio}"),
+            other => panic!("dragging the handle asked for {other:?}"),
+        }
+        assert_eq!(drag(5.0), Some(Request::Divide(*DIVIDES.start())), "the line went off the edge");
+        frame_at(&mut interface, &status, 900.0, vec![button_event(egui::pos2(5.0, 300.0), false)]);
+
+        // By the arrows, once it has the keyboard.
+        let tab = |interface: &mut Interface, status: &Status| {
+            frame_at(interface, status, 900.0, vec![key_event(egui::Key::Tab)]);
+            frame_at(interface, status, 900.0, Vec::new())
+        };
+        let mut held = false;
+        for _ in 0..12 {
+            let seen = tab(&mut interface, &status);
+            if seen.focused.as_deref() == Some("Move the divider") {
+                held = true;
+                break;
+            }
+        }
+        assert!(held, "the keyboard never reached the handle");
+        match frame_at(&mut interface, &status, 900.0, vec![key_event(egui::Key::ArrowRight)]).request {
+            Some(Request::Divide(ratio)) => assert!((ratio - 0.52).abs() < 0.001, "one press moved the line to {ratio}"),
+            other => panic!("an arrow on the handle asked for {other:?}"),
+        }
+
+        // And back to the middle.
+        status.compared.as_mut().expect("a comparison").ratio = 0.3;
+        frame_at(&mut interface, &status, 900.0, vec![egui::Event::PointerMoved(handle.center())]);
+        let twice = [true, false, true, false].map(|pressed| button_event(handle.center(), pressed)).to_vec();
+        assert_eq!(frame_at(&mut interface, &status, 900.0, twice).request, Some(Request::Divide(0.5)));
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
     }
 
     /// A flip of the blink has to reach the screen, and a still comparison
