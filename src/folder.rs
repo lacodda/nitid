@@ -5,9 +5,10 @@
 //! decoded ahead. The listing follows the folder while it is open (ADR 0034):
 //! a picture written into it joins the walk where the order puts it, one taken
 //! away leaves it, and one written again is told apart from one that stayed as
-//! it was. What the listing never does is re-sort what it already holds — the
-//! order is settled when the folder opens, so mid-session the arrow keys go
-//! where the person expects them to.
+//! it was. What the listing never does is re-sort what it already holds because
+//! a file changed: mid-session the arrow keys go where the person expects them
+//! to. It is sorted again only when they ask for another order, and then the
+//! picture on screen stays where it is and its neighbours change (ADR 0056).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-use crate::config::Order;
+use crate::config::{Order, SortKey};
 use crate::image_source;
 use crate::pattern::Pattern;
 
@@ -58,6 +59,10 @@ impl Stamp {
 struct Entry {
     path: PathBuf,
     stamp: Stamp,
+    /// When the file was made here. Beside the stamp rather than in it: a
+    /// stamp says whether a picture was written again, and that is a question
+    /// about its contents.
+    created: SystemTime,
 }
 
 /// Decides whether a picture carries a mark, for the filter that walks only
@@ -113,8 +118,9 @@ pub struct Folder {
     /// through a shoot in order expects.
     wrap: bool,
     /// The order the listing was put in, kept so a picture arriving later goes
-    /// where that order would have put it.
-    order: Order,
+    /// where that order would have put it. `None` for a selection, which keeps
+    /// the order it was given until the person asks for one.
+    order: Option<Order>,
     /// The name pattern the walk is narrowed to, if any.
     pattern: Option<Pattern>,
     /// Whether only marked pictures are walked, and how to tell.
@@ -159,7 +165,7 @@ impl Folder {
             entries,
             current,
             wrap,
-            order,
+            order: Some(order),
             pattern: None,
             marked: None,
             shown: None,
@@ -185,7 +191,7 @@ impl Folder {
             entries,
             current: 0,
             wrap,
-            order,
+            order: Some(order),
             pattern: None,
             marked: None,
             shown: None,
@@ -202,8 +208,9 @@ impl Folder {
     /// leaves the caller showing whatever it already had.
     /// The selection keeps the order it was given: the person picked these
     /// files in this order, and re-sorting them would answer a question they
-    /// did not ask. `wrap` still applies — it is about the ends of a list,
-    /// whichever list it is.
+    /// did not ask — until they do ask it, through [`reorder`](Self::reorder).
+    /// `wrap` still applies — it is about the ends of a list, whichever list it
+    /// is.
     pub fn of_selection(paths: &[PathBuf], wrap: bool) -> Option<Self> {
         let entries: Vec<Entry> = paths
             .iter()
@@ -217,7 +224,7 @@ impl Folder {
             entries,
             current: 0,
             wrap,
-            order: Order::Name,
+            order: None,
             pattern: None,
             marked: None,
             shown: None,
@@ -278,6 +285,28 @@ impl Folder {
             }
             None => false,
         }
+    }
+
+    /// The order the pictures are walked in. `None` for a selection nobody has
+    /// asked to sort: it goes the way it was handed over.
+    pub fn order(&self) -> Option<Order> {
+        self.order
+    }
+
+    /// Sort what is held another way, and stay on the picture on screen.
+    ///
+    /// The picture does not move and its neighbours do: someone looking at the
+    /// largest file who asks for dates wants to know what was shot around it,
+    /// not to be sent to the newest. The filters are worked out again, because
+    /// they hold places in the listing and every place has changed.
+    pub fn reorder(&mut self, order: Order) {
+        self.order = Some(order);
+        let on_screen = self.current().map(Path::to_path_buf);
+        self.entries.sort_by(|a, b| compare(order, a, b));
+        if let Some(path) = on_screen {
+            self.go_to(&path);
+        }
+        self.narrow();
     }
 
     /// The file the viewer is showing. `None` once the listing is empty —
@@ -547,7 +576,7 @@ impl Folder {
     /// The listing keeps its order rather than being re-sorted around the new
     /// name. Re-sorting would move the picture on screen to somewhere else in
     /// the folder mid-session, so the next arrow key would land somewhere the
-    /// person did not expect; the order is settled when the folder opens.
+    /// person did not expect; it is sorted again only when they ask.
     pub fn rename_current(&mut self, path: PathBuf) {
         if let Some(entry) = self.entries.get_mut(self.current) {
             entry.path = path;
@@ -579,7 +608,7 @@ impl Folder {
     /// a second time.
     pub fn restamp(&mut self, path: &Path) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path) {
-            entry.stamp = Stamp::read(path);
+            *entry = Entry::read(path.to_path_buf());
         }
     }
 
@@ -592,7 +621,7 @@ impl Folder {
         let Some(dir) = self.dir.clone() else {
             return Ok(Changes::default());
         };
-        let mut found = scan(&dir, self.order)?;
+        let mut found = scan(&dir, self.order.unwrap_or_default())?;
 
         let held: HashMap<&Path, Stamp> = self.entries.iter().map(|entry| (entry.path.as_path(), entry.stamp)).collect();
         let mut unsettled = false;
@@ -626,14 +655,15 @@ impl Folder {
     /// held to account without a real folder changing under a test.
     fn sync(&mut self, found: Vec<Entry>) -> Changes {
         let mut changes = Changes::default();
-        let found_stamps: HashMap<PathBuf, Stamp> = found.iter().map(|entry| (entry.path.clone(), entry.stamp)).collect();
+        let found_stamps: HashMap<PathBuf, (Stamp, SystemTime)> = found.iter().map(|entry| (entry.path.clone(), (entry.stamp, entry.created))).collect();
         let on_screen = self.entries.get(self.current).cloned();
 
         for entry in &mut self.entries {
-            if let Some(stamp) = found_stamps.get(&entry.path)
+            if let Some((stamp, created)) = found_stamps.get(&entry.path)
                 && *stamp != entry.stamp
             {
                 entry.stamp = *stamp;
+                entry.created = *created;
                 changes.rewritten.push(entry.path.clone());
             }
         }
@@ -693,7 +723,9 @@ impl Folder {
             self.entries = kept;
         }
 
-        arrived.sort_by(|a, b| compare(self.order, a, b));
+        if let Some(order) = self.order {
+            arrived.sort_by(|a, b| compare(order, a, b));
+        }
         for entry in arrived {
             changes.added.push(entry.path.clone());
             self.insert(entry);
@@ -704,11 +736,11 @@ impl Folder {
     }
 
     /// Put an entry where the folder's order says, keeping the cursor on the
-    /// picture it was on.
+    /// picture it was on. With no order to say, it goes to the end.
     fn insert(&mut self, entry: Entry) {
-        let at = self
-            .entries
-            .partition_point(|held| compare(self.order, held, &entry) == std::cmp::Ordering::Less);
+        let at = self.order.map_or(self.entries.len(), |order| {
+            self.entries.partition_point(|held| compare(order, held, &entry) == std::cmp::Ordering::Less)
+        });
         if !self.entries.is_empty() && at <= self.current {
             self.current += 1;
         }
@@ -796,9 +828,17 @@ impl Folder {
 
 impl Entry {
     fn read(path: PathBuf) -> Self {
+        let created = path.metadata().map_or(SystemTime::UNIX_EPOCH, |metadata| created(&metadata));
         let stamp = Stamp::read(&path);
-        Self { path, stamp }
+        Self { path, stamp, created }
     }
+}
+
+/// When a file was made. Where the filesystem does not keep that — some
+/// network shares, some Linux ones — the day it was last written stands in:
+/// the nearest thing known, and better than a folder in no order at all.
+fn created(metadata: &std::fs::Metadata) -> SystemTime {
+    metadata.created().or_else(|_| metadata.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 /// List the decodable images of a folder, in the order the settings ask for.
@@ -806,8 +846,8 @@ impl Entry {
 /// By name is the default and the shell's own order: case-insensitive, so
 /// `IMG_2.jpg` precedes `IMG_10.jpg` only when the names say so. Natural
 /// numeric ordering, where `IMG_10` follows `IMG_9`, is not offered yet — it
-/// is a third way to read a name rather than a fourth thing to sort on, and
-/// it belongs beside the name option when it arrives.
+/// is another way to read a name rather than another thing to sort on, and it
+/// belongs beside the name option when it arrives.
 ///
 /// The stamp comes from the listing itself: on Windows a directory listing
 /// already carries every file's size and time, so asking the entry costs no
@@ -830,6 +870,7 @@ fn scan(folder: &Path, order: Order) -> Result<Vec<Entry>> {
             };
             metadata.is_file().then(|| Entry {
                 stamp: Stamp::of(&metadata),
+                created: created(&metadata),
                 path,
             })
         })
@@ -846,24 +887,31 @@ fn scan(folder: &Path, order: Order) -> Result<Vec<Entry>> {
 /// desktop picture does, and choosing by other rules would let it pick a file
 /// the viewer would not show.
 pub fn pictures(dir: &Path) -> Result<Vec<(PathBuf, SystemTime)>> {
-    Ok(scan(dir, Order::Name)?.into_iter().map(|entry| (entry.path, entry.stamp.modified)).collect())
+    Ok(scan(dir, Order::default())?
+        .into_iter()
+        .map(|entry| (entry.path, entry.stamp.modified))
+        .collect())
 }
 
 /// The order the settings ask for, as a comparison of two entries.
 ///
-/// Name is the shell's own order and the default. The other two answer a
-/// different question — what did I shoot last, what is the big one — and both
-/// fall back to the name so that files sharing a date or a size keep a stable
-/// order rather than whatever the filesystem happened to hand over. One
-/// function for sorting the listing and for placing an arrival in it, so the
-/// two cannot disagree about where a picture belongs.
+/// Name is the shell's own order and the default. The others answer a
+/// different question — what did I shoot last, what is the big one — and all
+/// fall back to the name, from A whichever way round the order goes, so that
+/// files sharing a date or a size keep a stable order rather than whatever the
+/// filesystem happened to hand over. One function for sorting the listing and
+/// for placing an arrival in it, so the two cannot disagree about where a
+/// picture belongs.
 fn compare(order: Order, a: &Entry, b: &Entry) -> std::cmp::Ordering {
     let by_name = || sort_key(&a.path).cmp(&sort_key(&b.path));
-    match order {
-        Order::Name => by_name(),
-        Order::Modified => b.stamp.modified.cmp(&a.stamp.modified).then_with(by_name),
-        Order::Size => b.stamp.size.cmp(&a.stamp.size).then_with(by_name),
-    }
+    let ascending = match order.key {
+        SortKey::Name => by_name(),
+        SortKey::Modified => a.stamp.modified.cmp(&b.stamp.modified),
+        SortKey::Created => a.created.cmp(&b.created),
+        SortKey::Size => a.stamp.size.cmp(&b.stamp.size),
+    };
+    let directed = if order.descending { ascending.reverse() } else { ascending };
+    directed.then_with(by_name)
 }
 
 fn sort_key(path: &Path) -> String {
@@ -929,7 +977,7 @@ mod tests {
     #[test]
     fn lists_only_decodable_files_sorted_by_name() {
         let (dir, _) = folder_with(&["b.png", "a.JPG", "notes.txt", "c.gif"]);
-        let folder = Folder::open(&dir.path().join("a.JPG"), Order::Name, true).unwrap();
+        let folder = Folder::open(&dir.path().join("a.JPG"), Order::by(SortKey::Name), true).unwrap();
 
         assert_eq!(folder.len(), 3);
         assert_eq!(folder.position(), 0);
@@ -952,7 +1000,7 @@ mod tests {
             std::fs::write(dir.join(name), b"placeholder").expect("writing a temporary file");
         }
 
-        let folder = Folder::of_dir(&dir, Order::Name, true).unwrap();
+        let folder = Folder::of_dir(&dir, Order::by(SortKey::Name), true).unwrap();
 
         assert_eq!(names(&folder), ["a.png", "b.jpg", "c.png"]);
         assert_eq!(name_of(folder.current()), "a.png");
@@ -968,7 +1016,7 @@ mod tests {
             std::fs::write(dir.path().join(name), vec![0u8; bytes]).expect("writing a temporary file");
         }
 
-        let folder = Folder::of_dir(dir.path(), Order::Size, true).unwrap();
+        let folder = Folder::of_dir(dir.path(), Order::by(SortKey::Size), true).unwrap();
         assert_eq!(name_of(folder.current()), "b.png", "the largest file did not come first");
     }
 
@@ -977,7 +1025,7 @@ mod tests {
     #[test]
     fn a_folder_without_pictures_has_nothing_current() {
         let (dir, _) = folder_with(&["notes.txt"]);
-        let folder = Folder::of_dir(dir.path(), Order::Name, true).unwrap();
+        let folder = Folder::of_dir(dir.path(), Order::by(SortKey::Name), true).unwrap();
         assert!(folder.is_empty());
         assert_eq!(folder.current(), None);
     }
@@ -985,7 +1033,7 @@ mod tests {
     #[test]
     fn navigation_wraps_in_both_directions() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         assert_eq!(name_of(folder.next()), "b.png");
         assert_eq!(name_of(folder.next()), "c.png");
@@ -999,7 +1047,7 @@ mod tests {
     #[test]
     fn navigation_stops_at_the_ends_when_it_is_told_not_to_wrap() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, false).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), false).unwrap();
 
         // Backwards from the first goes nowhere, and leaves the cursor put.
         assert!(folder.previous().is_none());
@@ -1023,10 +1071,10 @@ mod tests {
             std::fs::write(dir.path().join(name), vec![0u8; bytes]).expect("writing a temporary file");
         }
 
-        let by_name = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let by_name = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
         assert_eq!(names(&by_name), ["a.png", "b.png", "c.png"]);
 
-        let by_size = Folder::open(&dir.path().join("a.png"), Order::Size, true).unwrap();
+        let by_size = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Size), true).unwrap();
         assert_eq!(names(&by_size), ["a.png", "c.png", "b.png"], "the largest file did not come first");
         // The cursor stays on the file that was opened, wherever the order
         // put it — opening a picture must always show that picture.
@@ -1056,7 +1104,7 @@ mod tests {
     #[test]
     fn first_and_last_jump_across_the_folder() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("b.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("b.png"), Order::by(SortKey::Name), true).unwrap();
 
         assert_eq!(name_of(folder.last()), "c.png");
         assert_eq!(name_of(folder.first()), "a.png");
@@ -1067,7 +1115,7 @@ mod tests {
     #[test]
     fn a_lone_image_reports_no_movement() {
         let (dir, _) = folder_with(&["only.png"]);
-        let mut folder = Folder::open(&dir.path().join("only.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("only.png"), Order::by(SortKey::Name), true).unwrap();
 
         assert_eq!(folder.len(), 1);
         assert!(folder.next().is_none());
@@ -1080,7 +1128,7 @@ mod tests {
     #[test]
     fn removing_the_current_file_lands_on_the_next_one() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("b.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("b.png"), Order::by(SortKey::Name), true).unwrap();
 
         let landed = name_of(folder.remove_current());
         assert_eq!(landed, "c.png");
@@ -1093,7 +1141,7 @@ mod tests {
     #[test]
     fn removing_the_last_file_steps_back() {
         let (dir, _) = folder_with(&["a.png", "b.png"]);
-        let mut folder = Folder::open(&dir.path().join("b.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("b.png"), Order::by(SortKey::Name), true).unwrap();
 
         let landed = name_of(folder.remove_current());
         assert_eq!(landed, "a.png");
@@ -1107,7 +1155,7 @@ mod tests {
     #[test]
     fn removing_the_only_file_leaves_nothing() {
         let (dir, _) = folder_with(&["only.png"]);
-        let mut folder = Folder::open(&dir.path().join("only.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("only.png"), Order::by(SortKey::Name), true).unwrap();
 
         assert!(folder.remove_current().is_none());
         assert_eq!(folder.len(), 0);
@@ -1128,7 +1176,7 @@ mod tests {
     #[test]
     fn removing_repeatedly_never_names_a_file_that_is_gone() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         let mut removed = Vec::new();
         loop {
@@ -1147,7 +1195,7 @@ mod tests {
     #[test]
     fn renaming_keeps_the_cursor_on_the_picture() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("b.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("b.png"), Order::by(SortKey::Name), true).unwrap();
 
         let renamed = dir.path().join("zzz.png");
         folder.rename_current(renamed.clone());
@@ -1163,7 +1211,7 @@ mod tests {
     #[test]
     fn a_file_missing_from_its_folder_still_opens() {
         let (dir, _) = folder_with(&["a.png"]);
-        let folder = Folder::open(&dir.path().join("gone.png"), Order::Name, true).unwrap();
+        let folder = Folder::open(&dir.path().join("gone.png"), Order::by(SortKey::Name), true).unwrap();
 
         // The cursor falls back to the start rather than refusing to open.
         assert_eq!(folder.position(), 0);
@@ -1184,7 +1232,7 @@ mod tests {
     #[test]
     fn going_to_a_listed_picture_moves_the_cursor_there() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png", "d.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, false).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), false).unwrap();
         let pinned = folder.current().unwrap().to_path_buf();
         folder.next();
         folder.next();
@@ -1203,7 +1251,7 @@ mod tests {
     #[test]
     fn a_filter_walks_only_what_it_admits() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png", "d.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         assert_eq!(folder.set_marked(named(&["b.png", "d.png"])), 2);
         assert_eq!(folder.len(), 2, "the count did not follow the filter");
@@ -1220,7 +1268,7 @@ mod tests {
     #[test]
     fn switching_the_filter_on_leaves_the_picture_alone() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         folder.set_marked(named(&["b.png", "c.png"]));
 
@@ -1240,11 +1288,11 @@ mod tests {
 
         // The cursor sits on c, which the filter excludes; b is behind it and
         // d ahead of it.
-        let mut folder = Folder::open(&dir.path().join("c.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("c.png"), Order::by(SortKey::Name), true).unwrap();
         folder.set_marked(named(&["b.png", "d.png"]));
         assert_eq!(name_of(folder.next()), "d.png", "stepping forward skipped the next admitted picture");
 
-        let mut folder = Folder::open(&dir.path().join("c.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("c.png"), Order::by(SortKey::Name), true).unwrap();
         folder.set_marked(named(&["b.png", "d.png"]));
         assert_eq!(name_of(folder.previous()), "b.png", "stepping back skipped the previous admitted picture");
     }
@@ -1254,7 +1302,7 @@ mod tests {
     #[test]
     fn the_ends_of_a_filtered_walk_are_its_own() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png", "d.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
         folder.set_marked(named(&["b.png", "c.png"]));
 
         assert_eq!(name_of(folder.first()), "b.png");
@@ -1266,7 +1314,7 @@ mod tests {
     #[test]
     fn a_filtered_walk_that_does_not_wrap_stops_at_its_own_end() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png", "d.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, false).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), false).unwrap();
         folder.set_marked(named(&["a.png", "b.png"]));
 
         assert_eq!(name_of(folder.next()), "b.png");
@@ -1277,7 +1325,7 @@ mod tests {
     #[test]
     fn a_filter_that_admits_nothing_has_nowhere_to_go() {
         let (dir, _) = folder_with(&["a.png", "b.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         assert_eq!(folder.set_marked(named(&[])), 0);
         assert_eq!(folder.len(), 0);
@@ -1293,7 +1341,7 @@ mod tests {
     #[test]
     fn a_filter_admitting_one_picture_reports_no_step() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("b.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("b.png"), Order::by(SortKey::Name), true).unwrap();
         folder.set_marked(named(&["b.png"]));
 
         assert!(folder.next().is_none(), "stepping onto the picture already shown was reported as a move");
@@ -1305,7 +1353,7 @@ mod tests {
     #[test]
     fn lifting_the_filter_gives_the_folder_back() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         folder.set_marked(named(&["c.png"]));
         assert!(folder.is_filtered());
@@ -1321,7 +1369,7 @@ mod tests {
     #[test]
     fn the_position_counts_within_the_filtered_walk() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png", "d.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
         folder.set_marked(named(&["b.png", "d.png"]));
 
         folder.next();
@@ -1339,7 +1387,7 @@ mod tests {
     #[test]
     fn refiltering_picks_up_a_mark_that_changed() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
         let marked = std::rc::Rc::new(std::cell::RefCell::new(vec!["b.png".to_string(), "c.png".to_string()]));
         let reading = marked.clone();
         folder.set_marked(Some(Box::new(move |path: &Path| {
@@ -1359,7 +1407,7 @@ mod tests {
     #[test]
     fn refiltering_an_unfiltered_folder_leaves_it_unfiltered() {
         let (dir, _) = folder_with(&["a.png", "b.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         assert_eq!(folder.refilter(), 2);
         assert!(!folder.is_filtered(), "re-running a filter that was not up switched one on");
@@ -1375,7 +1423,7 @@ mod tests {
     #[test]
     fn removing_a_file_keeps_the_filtered_walk_pointing_at_the_right_pictures() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png", "d.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
         folder.set_marked(named(&["c.png", "d.png"]));
 
         // Take out a.png, which sits below both admitted entries.
@@ -1392,7 +1440,7 @@ mod tests {
     #[test]
     fn removing_an_admitted_file_takes_it_out_of_the_walk() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("b.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("b.png"), Order::by(SortKey::Name), true).unwrap();
         folder.set_marked(named(&["b.png", "c.png"]));
 
         folder.remove_current();
@@ -1412,7 +1460,7 @@ mod tests {
     #[test]
     fn a_shuffle_is_told_what_the_arrow_keys_walk() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png", "d.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
         let name = |path: &PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
 
         assert_eq!(folder.walked().iter().map(name).collect::<Vec<_>>(), ["a.png", "b.png", "c.png", "d.png"]);
@@ -1435,7 +1483,7 @@ mod tests {
     #[test]
     fn a_name_pattern_narrows_the_walk_and_composes_with_the_marks() {
         let (dir, _) = folder_with(&["a.png", "a.jpg", "b.png", "b.jpg", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.jpg"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.jpg"), Order::by(SortKey::Name), true).unwrap();
         let name = |path: &PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
 
         assert_eq!(folder.set_pattern(Pattern::parse("*.png")), 3);
@@ -1457,7 +1505,7 @@ mod tests {
     #[test]
     fn the_newest_is_decided_by_time_and_only_among_the_walked() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.jpg"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         for (entry, age) in folder.entries.iter_mut().zip([30, 0, 10]) {
             entry.stamp.modified = base - Duration::from_secs(age);
@@ -1475,7 +1523,102 @@ mod tests {
                 modified: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
                 size,
             },
+            created: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
         }
+    }
+
+    /// Four pictures whose name, dates and weight all disagree, so an order
+    /// that read the wrong one of them comes out as another list.
+    fn disagreeing(dir: &Path, order: Order) -> Folder {
+        let made = |name, modified, made, size| Entry {
+            created: SystemTime::UNIX_EPOCH + Duration::from_secs(made),
+            ..entry(dir, name, modified, size)
+        };
+        let mut folder = listing(
+            dir,
+            order,
+            vec![
+                made("a.png", 30, 2, 20),
+                made("b.png", 10, 4, 10),
+                made("c.png", 40, 1, 40),
+                made("d.png", 20, 3, 30),
+            ],
+            0,
+        );
+        folder.reorder(order);
+        folder
+    }
+
+    /// Every key, both ways round. A key read from the wrong field, or a
+    /// direction applied to the wrong half, gives another of these lists.
+    #[test]
+    fn every_order_sorts_on_its_own_key_and_turns_round() {
+        for (key, natural) in [
+            (SortKey::Name, ["a.png", "b.png", "c.png", "d.png"]),
+            (SortKey::Modified, ["c.png", "a.png", "d.png", "b.png"]),
+            (SortKey::Created, ["b.png", "d.png", "a.png", "c.png"]),
+            (SortKey::Size, ["c.png", "d.png", "a.png", "b.png"]),
+        ] {
+            let order = Order::by(key);
+            let mut folder = disagreeing(Path::new("pictures"), order);
+            assert_eq!(names(&folder), natural, "{key:?}");
+            folder.reorder(order.reversed());
+            let mut turned = natural;
+            turned.reverse();
+            assert_eq!(names(&folder), turned, "{key:?} the other way round");
+        }
+    }
+
+    /// Asking for another order leaves the picture where it is and changes
+    /// what is beside it, with a filter up as much as without one.
+    #[test]
+    fn another_order_keeps_the_picture_and_moves_its_neighbours() {
+        let mut folder = disagreeing(Path::new("pictures"), Order::by(SortKey::Name));
+        assert!(folder.go_to(Path::new("pictures/a.png")));
+
+        folder.reorder(Order::by(SortKey::Modified));
+        assert_eq!(folder.order(), Some(Order::by(SortKey::Modified)));
+        assert_eq!(name_of(folder.current()), "a.png", "the picture on screen changed");
+        assert_eq!(folder.position(), 1);
+        assert_eq!(name_of(folder.next()), "d.png", "the neighbour is still the old order's");
+
+        // The filter holds places in the listing: left as they were, they
+        // would name other pictures after a sort.
+        folder.set_marked(Some(Box::new(|path| path.ends_with("b.png") || path.ends_with("c.png"))));
+        folder.reorder(Order::by(SortKey::Name));
+        assert_eq!(folder.walked(), [PathBuf::from("pictures/b.png"), PathBuf::from("pictures/c.png")]);
+        assert_eq!(name_of(folder.current()), "d.png");
+    }
+
+    /// Files that share a date stay in name order whichever way round the
+    /// dates go: turned with them, a burst would run backwards.
+    #[test]
+    fn a_tie_is_settled_by_name_from_a_both_ways_round() {
+        let dir = Path::new("pictures");
+        let order = Order::by(SortKey::Modified);
+        let mut folder = listing(
+            dir,
+            order,
+            vec![entry(dir, "b.png", 5, 1), entry(dir, "a.png", 5, 1), entry(dir, "c.png", 9, 1)],
+            0,
+        );
+        folder.reorder(order);
+        assert_eq!(names(&folder), ["c.png", "a.png", "b.png"]);
+        folder.reorder(order.reversed());
+        assert_eq!(names(&folder), ["a.png", "b.png", "c.png"]);
+    }
+
+    /// A selection goes the way it was handed over until an order is asked
+    /// for, and then it is a list like any other.
+    #[test]
+    fn a_selection_has_no_order_until_one_is_asked_for() {
+        let (_dir, paths) = folder_with(&["c.png", "a.png", "b.png"]);
+        let mut folder = Folder::of_selection(&paths, true).unwrap();
+        assert_eq!(folder.order(), None);
+        assert_eq!(names(&folder), ["c.png", "a.png", "b.png"]);
+        folder.reorder(Order::by(SortKey::Name));
+        assert_eq!(names(&folder), ["a.png", "b.png", "c.png"]);
+        assert_eq!(name_of(folder.current()), "c.png");
     }
 
     /// A listing over a folder that only exists as entries, so the
@@ -1486,7 +1629,7 @@ mod tests {
             entries,
             current,
             wrap: true,
-            order,
+            order: Some(order),
             pattern: None,
             marked: None,
             shown: None,
@@ -1498,7 +1641,7 @@ mod tests {
     #[test]
     fn an_arrival_goes_where_the_order_puts_it() {
         let dir = Path::new("pictures");
-        let mut folder = listing(dir, Order::Name, vec![entry(dir, "a.png", 1, 1), entry(dir, "c.png", 1, 1)], 1);
+        let mut folder = listing(dir, Order::by(SortKey::Name), vec![entry(dir, "a.png", 1, 1), entry(dir, "c.png", 1, 1)], 1);
 
         let changes = folder.sync(vec![entry(dir, "a.png", 1, 1), entry(dir, "b.png", 2, 1), entry(dir, "c.png", 1, 1)]);
 
@@ -1512,7 +1655,12 @@ mod tests {
     #[test]
     fn in_date_order_an_arrival_goes_first() {
         let dir = Path::new("pictures");
-        let mut folder = listing(dir, Order::Modified, vec![entry(dir, "old.png", 20, 1), entry(dir, "older.png", 10, 1)], 0);
+        let mut folder = listing(
+            dir,
+            Order::by(SortKey::Modified),
+            vec![entry(dir, "old.png", 20, 1), entry(dir, "older.png", 10, 1)],
+            0,
+        );
 
         folder.sync(vec![entry(dir, "old.png", 20, 1), entry(dir, "older.png", 10, 1), entry(dir, "zzz.png", 30, 1)]);
 
@@ -1527,7 +1675,7 @@ mod tests {
         let dir = Path::new("pictures");
         let mut folder = listing(
             dir,
-            Order::Name,
+            Order::by(SortKey::Name),
             vec![entry(dir, "a.png", 1, 1), entry(dir, "b.png", 1, 1), entry(dir, "c.png", 1, 1)],
             2,
         );
@@ -1547,7 +1695,7 @@ mod tests {
         let dir = Path::new("pictures");
         let mut folder = listing(
             dir,
-            Order::Name,
+            Order::by(SortKey::Name),
             vec![entry(dir, "a.png", 1, 1), entry(dir, "b.png", 1, 1), entry(dir, "c.png", 1, 1)],
             1,
         );
@@ -1578,7 +1726,7 @@ mod tests {
         let dir = Path::new("pictures");
         let mut folder = listing(
             dir,
-            Order::Name,
+            Order::by(SortKey::Name),
             vec![entry(dir, "a.png", 1, 1), entry(dir, "b.png", 7, 77), entry(dir, "c.png", 1, 1)],
             1,
         );
@@ -1600,7 +1748,7 @@ mod tests {
     #[test]
     fn a_rename_is_not_guessed_between_two_twins() {
         let dir = Path::new("pictures");
-        let mut folder = listing(dir, Order::Name, vec![entry(dir, "a.png", 1, 1), entry(dir, "b.png", 7, 77)], 1);
+        let mut folder = listing(dir, Order::by(SortKey::Name), vec![entry(dir, "a.png", 1, 1), entry(dir, "b.png", 7, 77)], 1);
 
         let changes = folder.sync(vec![entry(dir, "a.png", 1, 1), entry(dir, "x.png", 7, 77), entry(dir, "y.png", 7, 77)]);
 
@@ -1613,7 +1761,7 @@ mod tests {
     #[test]
     fn a_picture_written_again_is_reported_as_written_again() {
         let dir = Path::new("pictures");
-        let mut folder = listing(dir, Order::Name, vec![entry(dir, "a.png", 1, 1), entry(dir, "b.png", 1, 1)], 0);
+        let mut folder = listing(dir, Order::by(SortKey::Name), vec![entry(dir, "a.png", 1, 1), entry(dir, "b.png", 1, 1)], 0);
 
         let changes = folder.sync(vec![entry(dir, "a.png", 1, 1), entry(dir, "b.png", 2, 5)]);
         assert_eq!(changes.rewritten, vec![dir.join("b.png")]);
@@ -1630,7 +1778,12 @@ mod tests {
     fn a_picture_from_elsewhere_is_not_taken_away() {
         let dir = Path::new("pictures");
         let elsewhere = Path::new("downloads");
-        let mut folder = listing(dir, Order::Name, vec![entry(dir, "a.png", 1, 1), entry(elsewhere, "z.png", 1, 1)], 1);
+        let mut folder = listing(
+            dir,
+            Order::by(SortKey::Name),
+            vec![entry(dir, "a.png", 1, 1), entry(elsewhere, "z.png", 1, 1)],
+            1,
+        );
 
         let changes = folder.sync(vec![entry(dir, "a.png", 1, 1)]);
 
@@ -1643,7 +1796,7 @@ mod tests {
     #[test]
     fn an_arrival_is_filtered_like_the_rest() {
         let dir = Path::new("pictures");
-        let mut folder = listing(dir, Order::Name, vec![entry(dir, "a.png", 1, 1), entry(dir, "b.jpg", 1, 1)], 0);
+        let mut folder = listing(dir, Order::by(SortKey::Name), vec![entry(dir, "a.png", 1, 1), entry(dir, "b.jpg", 1, 1)], 0);
         folder.set_pattern(Pattern::parse("*.png"));
         assert_eq!(folder.len(), 1);
 
@@ -1665,7 +1818,7 @@ mod tests {
     #[test]
     fn the_viewers_own_copy_is_adopted_not_announced() {
         let (dir, _) = folder_with(&["a.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("c.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("c.png"), Order::by(SortKey::Name), true).unwrap();
 
         let copy = dir.path().join("b.png");
         std::fs::write(&copy, b"placeholder").unwrap();
@@ -1687,7 +1840,7 @@ mod tests {
     #[test]
     fn reading_the_folder_again_finds_what_changed_on_disk() {
         let (dir, _) = folder_with(&["a.png", "b.png", "c.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         std::fs::write(dir.path().join("d.png"), b"a new picture").unwrap();
         std::fs::write(dir.path().join("b.png"), b"written again, and longer").unwrap();
@@ -1706,7 +1859,7 @@ mod tests {
     #[test]
     fn an_empty_new_file_waits_until_it_has_been_written() {
         let (dir, _) = folder_with(&["a.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         std::fs::write(dir.path().join("b.png"), b"").unwrap();
         let changes = folder.rescan().unwrap();
@@ -1726,7 +1879,7 @@ mod tests {
         use std::io::Write;
 
         let (dir, _) = folder_with(&["a.png"]);
-        let mut folder = Folder::open(&dir.path().join("a.png"), Order::Name, true).unwrap();
+        let mut folder = Folder::open(&dir.path().join("a.png"), Order::by(SortKey::Name), true).unwrap();
 
         let mut writing = std::fs::File::create(dir.path().join("b.png")).unwrap();
         writing.write_all(b"the first half").unwrap();

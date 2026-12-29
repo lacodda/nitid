@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use crate::color::Passport;
 use crate::compare::{Layout, Table, Which};
 use crate::config::{
-    Appearance, Behaviour, Chrome, Config, Copies, Gestures, MAX_ZOOM_STEP, MIN_ZOOM_STEP, Minimap, Opening, Order, Programs, Sorting, Tools, Units, Updates,
+    Appearance, Behaviour, Chrome, Config, Copies, Gestures, MAX_ZOOM_STEP, MIN_ZOOM_STEP, Minimap, Opening, Order, Programs, SortKey, Sorting, Tools, Units, Updates,
     Wheel,
 };
 use crate::eyedropper::{NEIGHBOURHOOD_RADIUS, NEIGHBOURHOOD_SIDE, Neighbourhood, Reading};
@@ -3453,7 +3453,12 @@ fn opening_section(ui: &mut egui::Ui, behaviour: &mut Behaviour, hotkey_text: &m
         ui,
         "Order",
         &mut behaviour.order,
-        &[(Order::Name, "name"), (Order::Modified, "date"), (Order::Size, "size")],
+        &[
+            (Order::by(SortKey::Name), "name"),
+            (Order::by(SortKey::Modified), "date modified"),
+            (Order::by(SortKey::Created), "date created"),
+            (Order::by(SortKey::Size), "size"),
+        ],
     );
 
     ui.add_space(14.0);

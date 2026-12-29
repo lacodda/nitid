@@ -194,23 +194,30 @@ impl Opening {
     }
 }
 
-/// The order a folder's images are stepped through in.
+/// What a folder's pictures are sorted on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Order {
-    /// By file name, case-insensitively.
+pub enum SortKey {
+    /// The file name, case-insensitively.
     #[default]
     Name,
-    /// Most recently modified first.
+    /// When the file was last written.
     Modified,
-    /// Largest file first.
+    /// When the file was made in this place. A copy is new here however old
+    /// the photograph in it is, which is what "what did I bring in last" asks.
+    Created,
+    /// How much the file weighs.
     Size,
 }
 
-impl Order {
+impl SortKey {
+    /// Every key, in the order the window offers them and `A` walks them.
+    pub const ALL: [Self; 4] = [Self::Name, Self::Modified, Self::Created, Self::Size];
+
     fn parse(value: &str) -> Option<Self> {
         match value {
             "name" => Some(Self::Name),
             "modified" => Some(Self::Modified),
+            "created" => Some(Self::Created),
             "size" => Some(Self::Size),
             _ => None,
         }
@@ -220,7 +227,107 @@ impl Order {
         match self {
             Self::Name => "name",
             Self::Modified => "modified",
+            Self::Created => "created",
             Self::Size => "size",
+        }
+    }
+
+    /// What the window calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Modified => "Date modified",
+            Self::Created => "Date created",
+            Self::Size => "Size",
+        }
+    }
+
+    /// Which way round a person means when they name only the key: names from
+    /// A, and the latest or the largest first.
+    const fn descends(self) -> bool {
+        !matches!(self, Self::Name)
+    }
+}
+
+/// The order a folder's images are stepped through in: one for every folder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Order {
+    pub key: SortKey,
+    /// From the latest, the largest or Z.
+    pub descending: bool,
+}
+
+impl Order {
+    /// Sorted on `key`, the way round it is usually meant.
+    ///
+    /// Up to v0.49 this was the only way round there was, so a settings file
+    /// that names no direction still means what it meant.
+    pub const fn by(key: SortKey) -> Self {
+        Self {
+            key,
+            descending: key.descends(),
+        }
+    }
+
+    /// The next key round, for a key press that walks them.
+    pub fn next(self) -> Self {
+        let at = SortKey::ALL.iter().position(|key| *key == self.key).unwrap_or(0);
+        Self::by(SortKey::ALL[(at + 1) % SortKey::ALL.len()])
+    }
+
+    /// The same key, the other way round.
+    pub fn reversed(self) -> Self {
+        Self {
+            descending: !self.descending,
+            ..self
+        }
+    }
+
+    /// What comes first, in words: "ascending" says nothing about whether a
+    /// folder opens on the oldest picture or the newest.
+    pub fn first(self) -> &'static str {
+        match (self.key, self.descending) {
+            (SortKey::Name, false) => "A to Z",
+            (SortKey::Name, true) => "Z to A",
+            (SortKey::Modified | SortKey::Created, true) => "newest first",
+            (SortKey::Modified | SortKey::Created, false) => "oldest first",
+            (SortKey::Size, true) => "largest first",
+            (SortKey::Size, false) => "smallest first",
+        }
+    }
+
+    fn direction(self) -> &'static str {
+        if self.descending { "descending" } else { "ascending" }
+    }
+}
+
+/// How a comparison side by side divides the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Arrangement {
+    /// Whichever way shows the pinned picture larger.
+    #[default]
+    Auto,
+    /// Beside each other, whatever their shape.
+    Vertical,
+    /// One above the other.
+    Horizontal,
+}
+
+impl Arrangement {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "vertical" => Some(Self::Vertical),
+            "horizontal" => Some(Self::Horizontal),
+            _ => None,
+        }
+    }
+
+    fn render(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
         }
     }
 }
@@ -367,6 +474,9 @@ pub struct Behaviour {
     /// Whether stepping past the last image comes back to the first.
     pub wrap: bool,
     pub order: Order,
+    /// How the window is divided between two pictures being compared. Chosen
+    /// on the toolbar while they are, and kept for the next two.
+    pub split: Arrangement,
     /// The key that brings the newest picture up from anywhere in Windows.
     /// `None` when it is turned off.
     ///
@@ -384,6 +494,7 @@ impl Default for Behaviour {
             hold_zoom: false,
             wrap: true,
             order: Order::default(),
+            split: Arrangement::default(),
             hotkey: Some(crate::hotkey::Hotkey::default()),
         }
     }
@@ -578,6 +689,7 @@ impl Config {
 
     fn parse(text: &str) -> Self {
         let mut config = Self::default();
+        let mut direction = None;
 
         for line in text.lines() {
             let line = line.trim();
@@ -631,7 +743,9 @@ impl Config {
                 "opening" => config.behaviour.opening = Opening::parse(value).unwrap_or_default(),
                 "hold_zoom" => config.behaviour.hold_zoom = value == "true",
                 "wrap" => config.behaviour.wrap = value != "false",
-                "order" => config.behaviour.order = Order::parse(value).unwrap_or_default(),
+                "order" => config.behaviour.order = Order::by(SortKey::parse(value).unwrap_or_default()),
+                "direction" => direction = Some(value),
+                "split" => config.behaviour.split = Arrangement::parse(value).unwrap_or_default(),
                 // `off` is the one word that turns it off. Anything else that
                 // does not read as a combination takes the default rather than
                 // nothing: a typo in a file edited by hand should not quietly
@@ -688,6 +802,14 @@ impl Config {
             }
         }
 
+        // Read last, wherever the line stood: naming a key says which way
+        // round it goes, and a direction written above it must not be lost.
+        match direction {
+            Some("ascending") => config.behaviour.order.descending = false,
+            Some("descending") => config.behaviour.order.descending = true,
+            _ => {}
+        }
+
         config
     }
 
@@ -720,7 +842,9 @@ impl Config {
         out.push_str(&format!("opening = {}\n", self.behaviour.opening.render()));
         out.push_str(&format!("hold_zoom = {}\n", self.behaviour.hold_zoom));
         out.push_str(&format!("wrap = {}\n", self.behaviour.wrap));
-        out.push_str(&format!("order = {}\n", self.behaviour.order.render()));
+        out.push_str(&format!("order = {}\n", self.behaviour.order.key.render()));
+        out.push_str(&format!("direction = {}\n", self.behaviour.order.direction()));
+        out.push_str(&format!("split = {}\n", self.behaviour.split.render()));
         out.push_str(&format!(
             "hotkey = {}\n",
             self.behaviour.hotkey.map_or_else(|| "off".to_string(), |hotkey| hotkey.to_string())
@@ -895,7 +1019,9 @@ mod tests {
                 opening: Opening::Actual,
                 hold_zoom: true,
                 wrap: false,
-                order: Order::Modified,
+                // The way round nobody gets by naming the key alone.
+                order: Order::by(SortKey::Created).reversed(),
+                split: Arrangement::Horizontal,
                 hotkey: Some(crate::hotkey::Hotkey::parse("Ctrl+Shift+F9").unwrap()),
             },
             // Neither is the default: a round trip that carried the default
@@ -1064,6 +1190,45 @@ mod tests {
     fn the_defaults_survive_a_round_trip() {
         let config = Config::default();
         assert_eq!(Config::parse(&config.render()), config);
+    }
+
+    /// A file written before there was a direction names only the key, and it
+    /// has to go on meaning what it meant: the latest and the largest first.
+    #[test]
+    fn an_order_with_no_direction_goes_the_way_it_always_did() {
+        for (written, order) in [
+            ("name", Order::by(SortKey::Name)),
+            ("modified", Order::by(SortKey::Modified)),
+            ("size", Order::by(SortKey::Size)),
+        ] {
+            assert_eq!(Config::parse(&format!("order = {written}")).behaviour.order, order);
+        }
+        assert!(!Order::by(SortKey::Name).descending);
+        assert!(Order::by(SortKey::Modified).descending && Order::by(SortKey::Size).descending);
+
+        // A direction counts wherever its line stands, and a word that is
+        // neither leaves the key's own.
+        let above = Config::parse("direction = ascending\norder = size\n");
+        assert_eq!(above.behaviour.order, Order::by(SortKey::Size).reversed());
+        assert_eq!(Config::parse("order = size\ndirection = sideways\n").behaviour.order, Order::by(SortKey::Size));
+    }
+
+    /// One key walks every order and comes back, so it can be pressed without
+    /// counting; and no two orders are described in the same words.
+    #[test]
+    fn the_orders_go_round_and_say_what_comes_first() {
+        let mut order = Order::default();
+        let mut seen = Vec::new();
+        for _ in SortKey::ALL {
+            for order in [order, order.reversed()] {
+                let said = (order.key.label(), order.first());
+                assert!(!seen.contains(&said), "two orders are both called {said:?}");
+                seen.push(said);
+            }
+            order = order.next();
+        }
+        assert_eq!(order, Order::default());
+        assert_eq!(seen.len(), 8);
     }
 
     #[test]
