@@ -8,7 +8,7 @@
   <a href="https://github.com/lacodda/nitid/blob/main/LICENSE"><img src="https://img.shields.io/github/license/lacodda/nitid?style=flat-square" alt="License"></a>
 </p>
 
-<p align="center"><img src="https://raw.githubusercontent.com/lacodda/nitid/main/docs/public/screens/window.webp" alt="nitid with a photograph of a white ibis on a branch against a blue sky: the toolbar along the top - the mark, the file, stepping, zoom, turning, the marks, comparison, the reading tools, the slideshow and the other display - and the status line along the bottom saying the file, its place in the folder, its size, format, depth, that its colour is converted, and the zoom" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/lacodda/nitid/main/docs/public/screens/window.webp" alt="nitid with a photograph of a white ibis on a branch against a blue sky: the toolbar along the top - the mark, the folders and the file on the left, then icons for stepping, zoom, turning, the marks, comparison, the reading tools, the slideshow and the other display - and the status line along the bottom saying the file, its place in the folder, its size, format, depth, that its colour is converted, and the zoom" width="880"></p>
 
 ## Why
 
@@ -41,9 +41,12 @@ difference, not the function.
   clipping warning, an eyedropper that reads in the file's terms and the
   display's.
 - **Two frames at once.** `V` pins one and walks the rest of a burst beside it
-  with the zoom in step, `Shift+V` blinks the two in one place, and a table
-  says what the camera did differently - in stops and in fractions of a
-  second.
+  with the zoom in step, `Shift+V` blinks the two in one place, and a strip
+  under them says what the camera did differently - in stops and in fractions of
+  a second.
+- **Everything under the hand.** A toolbar of icons that names each key, a right
+  click for what can be done with the file - open with, show in Explorer, copy as
+  path - and `A` to walk the folder by name, date or size, either way round.
 - **A show for the room.** `S` runs the folder as a slideshow, `Shift+S`
   shuffled like a deck, and `D` puts the picture on a television or a
   projector while the laptop keeps its window - in HDR there if the television
@@ -110,7 +113,7 @@ and `M` then walks only the ones you marked. When two frames of a burst are
 too close to call, `V` puts them side by side and `Enter` keeps the better one
 pinned while you walk the rest:
 
-<p align="center"><img src="https://raw.githubusercontent.com/lacodda/nitid/main/docs/public/screens/compare.webp" alt="Two frames of a burst side by side, a snowy egret catching a fish: the pinned frame on the left, the next one on the right, and between them a table of what differs - the shutter a third of a stop faster, the aperture a third of a stop smaller, 31 seconds later - over one line naming what they share" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/lacodda/nitid/main/docs/public/screens/compare.webp" alt="Two frames of a burst side by side, a snowy egret catching a fish: the pinned frame on the left, the next one on the right, and under them a strip that names the two and says what differs - the shutter a third of a stop faster, the aperture a third of a stop smaller, 31 seconds later - and what they share" width="880"></p>
 
 The same reading is there for a script, without a window:
 

@@ -19,8 +19,7 @@ window back the way it was.
 folder is dealt like a deck, so every picture comes up once before any comes
 up twice, and a new round never opens on the picture the last one ended on.
 `S` and `Shift+S` switch between the two orders while the show runs. Both
-are on the toolbar too, as **Show** and **Shuffle**, beside **Display** for the
-other display below.
+are on the toolbar too, beside the button for the other display below.
 
 **While it runs:**
 

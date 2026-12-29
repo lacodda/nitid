@@ -11,7 +11,7 @@ a slideshow and its pace, the picture being on another display, the folder
 being followed, a name pattern or the marks narrowing the walk — and
 everything else appears when you reach for it.
 
-![The toolbar down over a photograph of a white ibis: the mark and the file on the left, the actions across the rest, and the status line along the bottom](/nitid/screens/window.webp)
+![The toolbar down over a photograph of a white ibis: the mark and the file on the left, the actions as icons across the rest, and the status line along the bottom](/nitid/screens/window.webp)
 
 Move the pointer to the top of the window and a toolbar comes down. It is the
 top bar every product of the lacodda line opens with: the mark and the name on
@@ -24,19 +24,48 @@ and the actions on the right: step
 through the folder, zoom, fit, actual size, turn, the backdrop, the zoom lock,
 the marks and the comparison, the Info panel, the histogram, the clipping
 zebra, the eyedropper, a slideshow in order or shuffled, the other display,
-printing, and full screen, the settings and the keys. It carries nothing the
-keyboard does not, and every button names its key. Press `?` for the full
-list.
+printing, and full screen, the settings and the keys. The buttons are icons:
+rest the pointer on one and it says what it does and which key does the same. It
+carries nothing the keyboard does not. Press `?` for the full list.
 
 **A narrow window keeps every button.** When the actions do not fit beside the
 mark and the name, the last groups go behind a `…` button at the right, whole
-and in their order, and come back as the window widens — at 1280 pixels and
-150% scaling the picture panels and the slideshow, display and print group are
-in it. The menu shows each button's key beside it, and the state of the ones
-that switch something on. Full screen, the settings and the key list never go
+and in their order, and come back as the window widens. The menu shows each button's key beside it,
+and the state of the ones that switch something on. Full screen, the settings and the key list never go
 into it: they are where you look when a button is not where you expected.
 While the menu is open the toolbar stays down, wherever the pointer goes; a
 click or `Esc` puts it away, and `Esc` then does nothing else.
+
+**The status line gives way too.** In a narrow window the facts leave from its
+end, whole, and then the name gives up its beginning. Nothing is drawn over
+anything else.
+
+## The picture's menu
+
+A right click on the picture opens what can be done with the file, each line
+with the key that does the same:
+
+- **Open with** — the program that edits it, the ones set for `Alt+1`-`9`, or
+  *Choose a program…*, which is Windows' own list;
+- **Show in Explorer**, with the file selected;
+- **Copy image** and **Copy as path**, the path in quotes, ready for a terminal;
+- **Sort order**, **Compare with next**, **Set as desktop picture**;
+- **Delete**, to the recycle bin.
+
+The arrow keys and `Enter` walk it; `Esc` or a click elsewhere puts it away and
+does nothing else.
+
+## The order of the folder
+
+The count in the status line — `17 of 248` — is a button. It opens the order the
+arrow keys walk the folder in: by name, date modified, date created or size, and
+either way round. `A` takes the next of them without opening anything, and
+`Shift+A` turns the direction round; a message says what the order is now.
+
+The picture on screen stays where it is and its neighbours change. The order is
+one for all folders and is remembered, so an arrow key means the same thing
+wherever you are. See
+[ADR 0056](https://github.com/lacodda/nitid/blob/main/docs/adr/0056-the-order-of-a-folder-is-one-choice-for-all-of-them.md).
 
 <!-- historical versions -->
 **It is not on the way to the picture.** The first frame is the photograph
@@ -69,9 +98,15 @@ first drawn, so reading them costs the picture nothing. A glyph those fonts do
 not have is drawn by the ones nitid carries. See
 [ADR 0053](https://github.com/lacodda/nitid/blob/main/docs/adr/0053-the-line-typefaces-are-read-from-windows-beside-the-startup.md).
 
-Two things are deliberately not themed. The grey behind the photograph stays
-neutral in both themes, because a tinted backdrop shifts how the picture's own
-colours are judged. And marks drawn on the photograph — the crop frame, the
+The buttons, menus and dialogs have dowel's forms as well as its colours, and a
+screen reader is told what each one is called and how it stands. See
+[ADR 0057](https://github.com/lacodda/nitid/blob/main/docs/adr/0057-the-interface-has-icons-and-dowels-controls.md)
+and
+[ADR 0058](https://github.com/lacodda/nitid/blob/main/docs/adr/0058-the-window-answers-a-screen-reader.md).
+
+Two things are deliberately not themed. The scene behind the photograph is the
+same near-black in both themes, because what is lit should be the picture. And
+marks drawn on the photograph — the crop frame, the
 eyedropper — stay black and white, the way a camera's focus frame is, so they
 read on any picture.
 
@@ -88,8 +123,8 @@ into the display's headroom would compete with the photograph. See
 [ADR 0017](https://github.com/lacodda/nitid/blob/main/docs/adr/0017-the-interface-is-composited-through-our-own-shader.md).
 
 Nothing here polls. A frame is laid out only when it would look different from
-the last one, and the only thing that asks the loop to wake is a message while
-it is fading.
+the last one, and the only things that ask the loop to wake are a message while
+it is fading and a hint that is about to come up.
 
 ## What the file says
 

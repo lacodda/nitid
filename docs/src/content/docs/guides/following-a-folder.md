@@ -39,8 +39,8 @@ second time as somebody else's arrival.
 
 The order of what is already listed never changes under you. A file whose date
 moves is not re-sorted mid-session, so the next arrow key goes where you expect;
-the order is settled when the folder opens, and an arrival is put where that
-order would have put it — first, in date order.
+the order changes when you change it (`A`), and an arrival is put where that
+order would have put it — first, with the newest first.
 
 A selection of files — several picked in Explorer and opened together — is a
 list rather than a place, and is not followed. Neither is a folder Windows will

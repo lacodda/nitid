@@ -20,11 +20,14 @@ From a prompt, nitid also describes and converts pictures - see
 | --- | --- |
 | `←` `→` | previous / next image in the folder |
 | `Home` `End` | first / last image |
+| `A` | the next order of the folder: name, date modified, date created, size |
+| `Shift+A` | the same order, the other way round |
 | `Space` | pause / resume a slideshow or an animation; next image on a still; in a look from Explorer, put it away |
 | Wheel | zoom around the cursor, or step through the folder |
 | Ctrl+Wheel | whichever of the two the bare wheel is not |
 | Drag | pan |
 | Middle click | toggle fit and 100% |
+| Right click | what can be done with the picture, as a menu |
 | `+` `-` | zoom in / out |
 | `0` `1` | fit to window / actual size |
 | `Z` | hold for 100% under the cursor |
@@ -84,19 +87,20 @@ here as everywhere else on a scaled display.
 
 `,` opens the settings, or the gear on the toolbar; `Esc` closes them. There is
 no OK button — a change takes effect as it is made, so a threshold can be
-dragged while watching what it marks. Nine sections:
+dragged while watching what it marks. Ten sections:
 
 | Section | What it holds |
 | --- | --- |
 | Gestures | what the bare wheel does — zoom or step through the folder — how far one notch zooms, whether the wheel is reversed, whether the middle button toggles fit and 100% |
 | View | when the toolbar and the status line are on screen: on hover, always, or never; when the minimap is — zoomed, always or never; and what shows behind transparency when a picture opens |
-| Opening | fit or 100% for a picture that arrives, whether the framing is held across a step, whether the folder wraps at its ends, the order it is walked in — name, date or size — and the hotkey that brings the newest picture up from anywhere, or `off` |
+| Opening | fit or 100% for a picture that arrives, whether the framing is held across a step, whether the folder wraps at its ends, the order it is walked in — name, date modified, date created or size, ascending or descending — and the hotkey that brings the newest picture up from anywhere, or `off` |
 | Slideshow | how long each picture stays up, from a second to ten minutes |
 | Colour | where the clipping zebra draws its two lines, the units the eyedropper reads in, what a click copies, and whether the eyedropper magnifies the pixels around the pointer |
 | Sending | the size budget and the maximum width `Ctrl+Alt+C` copies a picture to |
 | Files | the nine folders `Ctrl+1`-`9` sort a picture into |
 | Programs | the editor `E` opens a picture in, and the nine programs `Alt+1`-`9` hand it to |
 | Desktop | what is changing the desktop's picture, and a button to stop it; how often a folder changes it, from five minutes to a day; and whether the picture fills the screen or shows whole |
+| Updates | whether a newer release is installed by itself, and a button to ask for one now |
 
 Ctrl+wheel always performs whichever gesture the bare wheel does not, so both
 are reachable whichever way round the setting is.
@@ -138,5 +142,6 @@ See [The desktop's picture](/nitid/guides/the-desktop-picture/).
 | `NITID_SECOND_SCREEN_HERE=1` | let `D` open the other display as a plain window on this one, so the second screen can be exercised on a machine with a single display |
 | `NITID_SECOND_SCREEN_PROFILE=<file>` | convert the other display for the ICC profile in the file instead of the one Windows assigned to it, so a stand-in second screen can be a display of another colour; used by the two-display gate |
 | `NITID_HANDOVER_REPORT=1` | print which process the foreground was offered to when a file is handed over; used by the one-window gate |
+| `NITID_FRAME_RECORD=<file>` | write every frame of the window into the file, `.png` or `.bmp`, over the last one, read back from what the window was given; how the interface is looked at where there is no screen to photograph |
 | `NITID_DESKTOP_RECORD=<file>` | write what the desktop would have been told into the file instead of changing the desktop's picture, so the whole way there can be run on a desktop that is not the test's to change |
 | `NITID_JUMP_LIST_RECORD=<file>` | write the taskbar's Jump List into the file instead of giving it to the shell, a folder a line; lines named in `<file>.removed` are taken as removed by hand. Every gate that starts a viewer sets it, so none replaces your own list |
