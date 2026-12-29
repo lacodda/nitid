@@ -1382,7 +1382,7 @@ impl App {
         let window = self.renderer.as_ref()?.size(Screen::Main)?;
         let gutter = self.gutter();
         let split = compare::split_for(comparison.pinned.size, window, gutter);
-        Some((split, compare::panes(window, split, gutter)))
+        Some((split, compare::panes((0, 0, window.0, window.1), split, gutter, 0.5)))
     }
 
     /// The size the picture on screen is framed against: its pane while two
@@ -1944,7 +1944,7 @@ impl App {
             Layout::Side => {
                 let gutter = (compare::GUTTER * scale_factor).round() as u32;
                 let split = compare::split_for(comparison.pinned.size, window, gutter);
-                let [left, right] = compare::panes(window, split, gutter);
+                let [left, right] = compare::panes((0, 0, window.0, window.1), split, gutter, 0.5);
                 vec![pinned(left), current(right)]
             }
             Layout::Blink => match comparison.showing(now) {

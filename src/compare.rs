@@ -63,9 +63,9 @@ pub enum Split {
 /// picture. Decided by the pinned picture alone, which is what keeps the panes
 /// still while the arrow keys walk the other one through frames of any shape.
 /// A tie goes across, the way a person reads two things.
-pub fn split_for(pinned: (u32, u32), window: (u32, u32), gutter: u32) -> Split {
+pub fn split_for(pinned: (u32, u32), room: (u32, u32), gutter: u32) -> Split {
     let (width, height) = (pinned.0.max(1) as f32, pinned.1.max(1) as f32);
-    let (window_width, window_height) = (window.0 as f32, window.1 as f32);
+    let (window_width, window_height) = (room.0 as f32, room.1 as f32);
     let half = |length: f32| ((length - gutter as f32) / 2.0).max(1.0);
 
     let across = (half(window_width) / width).min(window_height / height);
@@ -73,26 +73,30 @@ pub fn split_for(pinned: (u32, u32), window: (u32, u32), gutter: u32) -> Split {
     if down > across { Split::Down } else { Split::Across }
 }
 
-/// The two panes, pinned first, as `(left, top, width, height)` in physical
-/// pixels.
+/// The two panes cut out of `area`, pinned first, in physical pixels.
 ///
-/// The gutter goes between them and the odd pixel, when there is one, to the
-/// second pane: both are then the same size to within a pixel, and a matched
-/// framing is matched against the size it is drawn in.
-pub fn panes(window: (u32, u32), split: Split, gutter: u32) -> [Rect; 2] {
-    let (width, height) = window;
+/// `ratio` is how much of the way across, or down, the pinned one takes: half,
+/// until the line between them is moved. The gutter goes between them and the
+/// odd pixel, when there is one, to the second pane: split in half, both are
+/// then the same size to within a pixel, and a matched framing is matched
+/// against the size it is drawn in.
+pub fn panes(area: Rect, split: Split, gutter: u32, ratio: f32) -> [Rect; 2] {
+    let (left, top, width, height) = area;
+    // Down to a whole pixel, so that a half is what integer division makes of
+    // it and the odd pixel stays with the second pane.
+    let first_of = |room: u32| ((room as f32 * ratio.clamp(0.0, 1.0)) as u32).min(room);
     match split {
         Split::Across => {
             let gutter = gutter.min(width);
-            let first = (width - gutter) / 2;
+            let first = first_of(width - gutter);
             let second = width - gutter - first;
-            [(0, 0, first, height), (first + gutter, 0, second, height)]
+            [(left, top, first, height), (left + first + gutter, top, second, height)]
         }
         Split::Down => {
             let gutter = gutter.min(height);
-            let first = (height - gutter) / 2;
+            let first = first_of(height - gutter);
             let second = height - gutter - first;
-            [(0, 0, width, first), (0, first + gutter, width, second)]
+            [(left, top, width, first), (left, top + first + gutter, width, second)]
         }
     }
 }
@@ -512,7 +516,7 @@ mod tests {
     fn two_panes_tile_the_window_around_the_gutter() {
         for window in [(1600, 1000), (1601, 999), (3, 3)] {
             for split in [Split::Across, Split::Down] {
-                let [first, second] = panes(window, split, 4);
+                let [first, second] = panes((0, 0, window.0, window.1), split, 4, 0.5);
                 let gutter = 4.min(if split == Split::Across { window.0 } else { window.1 });
                 match split {
                     Split::Across => {
@@ -531,11 +535,29 @@ mod tests {
         }
     }
 
+    /// The line between the panes goes where it is put, and the panes keep to
+    /// the room they were given: under the toolbar, over the strip.
+    #[test]
+    fn a_moved_line_shares_the_same_room_out_differently() {
+        let area = (0, 60, 1500, 800);
+        let [first, second] = panes(area, Split::Across, 6, 0.2);
+        assert_eq!((first.2 + 6 + second.2, first.2), (1500, 298), "the first pane is not a fifth of the width");
+        assert_eq!([first.1, second.1, first.3, second.3], [60, 60, 800, 800], "a pane left its room");
+
+        let [first, second] = panes(area, Split::Down, 6, 0.75);
+        assert_eq!((first.1, second.1 + second.3), (60, 860), "the panes left their room");
+        assert_eq!(first.3 + 6 + second.3, 800);
+        assert!(first.3 > second.3, "the line moved the wrong way");
+
+        // A window with no room in it has panes of no size, and no panic.
+        assert_eq!(panes((0, 0, 0, 0), Split::Down, 6, 0.5), [(0, 0, 0, 0), (0, 0, 0, 0)]);
+    }
+
     /// A position names the pane it is in and a place inside it, and the
     /// seam belongs to whichever pane is nearer.
     #[test]
     fn a_position_names_its_pane_and_the_place_in_it() {
-        let across = panes((1000, 600), Split::Across, 4);
+        let across = panes((0, 0, 1000, 600), Split::Across, 4, 0.5);
         assert_eq!(pane_at(&across, Split::Across, (100.0, 50.0)), (Which::Pinned, (100.0, 50.0)));
         let (which, local) = pane_at(&across, Split::Across, (704.0, 50.0));
         assert_eq!(which, Which::Current);
@@ -543,7 +565,7 @@ mod tests {
         assert_eq!(pane_at(&across, Split::Across, (497.0, 10.0)).0, Which::Pinned, "the near half of the seam");
         assert_eq!(pane_at(&across, Split::Across, (501.0, 10.0)).0, Which::Current, "the far half of the seam");
 
-        let down = panes((1000, 600), Split::Down, 4);
+        let down = panes((0, 0, 1000, 600), Split::Down, 4, 0.5);
         assert_eq!(pane_at(&down, Split::Down, (900.0, 100.0)).0, Which::Pinned);
         assert_eq!(pane_at(&down, Split::Down, (900.0, 500.0)).0, Which::Current);
     }
