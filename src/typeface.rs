@@ -42,10 +42,23 @@ pub struct Face {
     /// The instance of a variable font: weight, and optical size where the
     /// font has one. Empty for a font with a single instance.
     axes: &'static [(&'static [u8; 4], f32)],
+    /// How far the face is moved down, as a share of its size, for its
+    /// capitals and digits to stand in the middle of their line.
+    ///
+    /// egui puts the middle of a line's height in the middle of a row, and
+    /// each face has its own idea of where in that height the letters are:
+    /// Segoe UI keeps them low, Consolas high. Side by side in a row the
+    /// figures stood above the words. Each value is the face's own: half its
+    /// capitals' height, less the way from the middle of its line to the
+    /// baseline.
+    drop: f32,
 }
 
 /// dowel's regular weight, as a variable font's `wght` coordinate.
 const NORMAL: f32 = dowel::font_weight::NORMAL as f32;
+
+/// Every Segoe UI is drawn over the same metrics.
+const SEGOE_DROP: f32 = -0.064;
 
 /// The faces of dowel's stacks that Windows keeps, and where it keeps them.
 ///
@@ -63,21 +76,43 @@ const ON_WINDOWS: [Face; 4] = [
         name: "Segoe UI Variable Text",
         file: "SegUIVar.ttf",
         axes: &[(b"wght", NORMAL), (b"opsz", 10.5)],
+        drop: SEGOE_DROP,
     },
     Face {
         name: "Segoe UI",
         file: "segoeui.ttf",
         axes: &[],
+        drop: SEGOE_DROP,
     },
     Face {
         name: "Cascadia Code",
         file: "CascadiaCode.ttf",
         axes: &[(b"wght", NORMAL)],
+        drop: 0.0,
     },
     Face {
         name: "Consolas",
         file: "consola.ttf",
         axes: &[],
+        drop: 0.162,
+    },
+];
+
+/// The sans faces again at dowel's semibold, for the names and the headings:
+/// the variable face at another weight, and for the plain one the file Windows
+/// keeps its semibold in.
+const STRONG_ON_WINDOWS: [Face; 2] = [
+    Face {
+        name: "Segoe UI Variable Text",
+        file: "SegUIVar.ttf",
+        axes: &[(b"wght", dowel::font_weight::SEMIBOLD as f32), (b"opsz", 10.5)],
+        drop: SEGOE_DROP,
+    },
+    Face {
+        name: "Segoe UI",
+        file: "seguisb.ttf",
+        axes: &[],
+        drop: SEGOE_DROP,
     },
 ];
 
@@ -106,6 +141,8 @@ pub fn mono() -> Vec<Face> {
 pub struct Found {
     sans: Vec<(Face, FontData)>,
     mono: Vec<(Face, FontData)>,
+    /// The sans faces at the weight names and headings are set in.
+    strong: Vec<(Face, FontData)>,
 }
 
 impl Found {
@@ -130,6 +167,7 @@ impl Found {
         Self {
             sans: read(&sans()),
             mono: read(&mono()),
+            strong: read(&STRONG_ON_WINDOWS),
         }
     }
 
@@ -151,6 +189,16 @@ impl Found {
                 chain.splice(0..0, names);
             }
         }
+        // The heavier faces first, then everything the ordinary words have: a
+        // machine without them sets its names in the ordinary weight.
+        let mut strong = Vec::new();
+        for (face, data) in self.strong {
+            let name = format!("{} Semibold", face.name);
+            fonts.font_data.insert(name.clone(), Arc::new(data));
+            strong.push(name);
+        }
+        strong.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+        fonts.families.insert(crate::theme::strong_family(), strong);
         fonts
     }
 }
@@ -174,6 +222,7 @@ impl Face {
         let coords = VariationCoords::new(moved);
         data.tweak(FontTweak {
             coords,
+            y_offset_factor: self.drop,
             ..FontTweak::default()
         })
     }
@@ -215,6 +264,10 @@ pub fn bundled() -> FontDefinitions {
     if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
         proportional.push("Hack".to_owned());
     }
+    // The heavier family has to exist from the first frame: egui panics on a
+    // family it was never told of, and there is no bold among its own faces.
+    let ordinary = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    fonts.families.insert(crate::theme::strong_family(), ordinary);
     fonts
 }
 
@@ -293,6 +346,11 @@ mod tests {
         assert_eq!(proportional.first().map(String::as_str), Some("Ubuntu-Light"));
         assert_eq!(proportional.last().map(String::as_str), Some("Hack"));
         assert_eq!(fonts.families[&FontFamily::Monospace].first().map(String::as_str), Some("Hack"));
+        assert_eq!(
+            &fonts.families[&crate::theme::strong_family()],
+            proportional,
+            "names are drawn in no face at all"
+        );
     }
 
     /// The faces found go in front, in the stack's order, and egui's stay
@@ -303,6 +361,7 @@ mod tests {
         let found = Found {
             sans: sans().into_iter().map(|face| (face, stand_in())).collect(),
             mono: vec![(mono()[1], stand_in())],
+            strong: vec![(STRONG_ON_WINDOWS[1], stand_in())],
         };
         let fonts = found.definitions();
         let proportional = &fonts.families[&FontFamily::Proportional];
@@ -313,9 +372,13 @@ mod tests {
         );
         let monospace = &fonts.families[&FontFamily::Monospace];
         assert_eq!(&monospace[..2], ["Consolas", "Hack"]);
+        // The names are set in the heavier face, and in the ordinary ones for
+        // whatever it lacks.
+        let strong = &fonts.families[&crate::theme::strong_family()];
+        assert_eq!(&strong[..3], ["Segoe UI Semibold", "Segoe UI Variable Text", "Segoe UI"]);
         // Every name in a family has its data, or egui panics on the first
         // frame.
-        for name in proportional.iter().chain(monospace) {
+        for name in proportional.iter().chain(monospace).chain(strong) {
             assert!(fonts.font_data.contains_key(name), "{name} is in a family and has no data");
         }
     }
@@ -356,6 +419,29 @@ mod tests {
                 });
                 assert_eq!(drawn, Some(wanted), "{} is drawn at {:?} on {}", face.name, drawn, String::from_utf8_lossy(tag));
             }
+        }
+    }
+
+    /// Whatever the face, a capital stands in the middle of its line, so the
+    /// figures and the words of one row stand level.
+    #[cfg(windows)]
+    #[test]
+    fn a_capital_stands_in_the_middle_of_its_line() {
+        let fonts = folder().expect("WINDIR is set on Windows");
+        for face in ON_WINDOWS.iter().chain(&STRONG_ON_WINDOWS) {
+            let Ok(bytes) = std::fs::read(fonts.join(face.file)) else {
+                continue;
+            };
+            let mut alone = FontDefinitions::empty();
+            alone.font_data.insert(face.name.to_owned(), Arc::new(face.data(bytes)));
+            alone.families.insert(FontFamily::Proportional, vec![face.name.to_owned()]);
+            let mut fonts = egui::epaint::text::Fonts::new(Default::default(), alone);
+            // Large, for the pixel grid to be small beside the letter.
+            let line = fonts
+                .with_pixels_per_point(1.0)
+                .layout_no_wrap("H".to_owned(), FontId::proportional(100.0), crate::theme::CLEAR);
+            let off = line.mesh_bounds.center().y - line.rect.center().y;
+            assert!(off.abs() <= 1.0, "{} stands {off} % of its size off the middle", face.name);
         }
     }
 

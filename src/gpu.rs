@@ -19,6 +19,7 @@ use crate::image_source::{DecodedImage, Depth, Orientation};
 use crate::tiles::{self, Grid, Span, Tile};
 
 mod overlay;
+mod record;
 use crate::view::View;
 pub use overlay::Overlay;
 
@@ -114,14 +115,43 @@ impl Backdrop {
     }
 }
 
-/// The colour behind the image. It matches the shader's compositing background
-/// so a transparent PNG blends into the window rather than onto a seam.
-const BACKGROUND: wgpu::Color = wgpu::Color {
-    r: 0.09,
-    g: 0.09,
-    b: 0.10,
-    a: 1.0,
-};
+/// The scene behind the picture, `#0B0E11`, as the reference layout draws it:
+/// dark enough that the photograph is what is lit (ADR 0055).
+///
+/// Written as the bytes a display is meant to show rather than as light. Up to
+/// v0.49 this was `0.09`, meant as nine per cent grey and taken by the surface
+/// as light: it encodes light on write, so what reached the screen was
+/// `#555557`, and the scene that is dark by decision was a mid grey.
+const SCENE: [u8; 3] = [0x0B, 0x0E, 0x11];
+
+/// What a surface is cleared to, so that it shows the scene.
+///
+/// A clear is stored the way a shader's output is, but no shader runs: an
+/// `*Srgb` format encodes it, so it has to be light; an extended-range surface
+/// carries light as it is; and on any other format the value lands in the
+/// buffer untouched, so it has to be encoded already. It is the colour
+/// `backdrop_at` gives in `shader.wgsl`, so a transparent picture blends into
+/// the window rather than onto a seam.
+fn scene_on(output: Output) -> wgpu::Color {
+    let [r, g, b] = SCENE.map(|byte| {
+        let encoded = f64::from(byte) / 255.0;
+        if output.encodes_srgb() || output.is_hdr() {
+            light_of(encoded)
+        } else {
+            encoded
+        }
+    });
+    wgpu::Color { r, g, b, a: 1.0 }
+}
+
+/// The light an sRGB-encoded value stands for.
+fn light_of(encoded: f64) -> f64 {
+    if encoded <= 0.04045 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
 
 /// Placement uniforms, laid out to match `Placement` in `shader.wgsl`.
 ///
@@ -528,6 +558,8 @@ pub struct Renderer {
     /// surface capabilities need the adapter.
     adapter: wgpu::Adapter,
     pictures: Pictures,
+    /// Where every frame of the main window is written, in a run asked to.
+    record: Option<record::Record>,
     main: Swapchain,
     /// The other display's, while the picture is being shown there.
     second: Option<Swapchain>,
@@ -704,6 +736,7 @@ impl Renderer {
             instance,
             adapter,
             pictures,
+            record: record::Record::asked(),
             main,
             second: None,
         })
@@ -998,6 +1031,11 @@ impl Renderer {
         };
 
         self.pictures.queue.submit(extra.into_iter().chain(std::iter::once(encoder.finish())));
+        if let Some(record) = self.record.as_ref().filter(|_| screen == Screen::Main)
+            && let Err(error) = record.take(&self.pictures.device, &self.pictures.queue, &frame.texture)
+        {
+            eprintln!("nitid: the frame was not recorded: {error:#}");
+        }
         self.pictures.queue.present(frame);
         // The other display draws only when what it shows has changed, and
         // the report is how that is counted rather than assumed.
@@ -1469,7 +1507,7 @@ impl Pictures {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(BACKGROUND),
+                        load: wgpu::LoadOp::Clear(scene_on(output)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1624,7 +1662,12 @@ fn report(output: Output, headroom: Option<f32>) {
 /// would pick something else.
 fn configure(capabilities: &wgpu::SurfaceCapabilities, output: Output, size: (u32, u32)) -> wgpu::SurfaceConfiguration {
     wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        // Read back only in a run that was asked to record its frames.
+        usage: if record::Record::is_asked() {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | (capabilities.usages & wgpu::TextureUsages::COPY_SRC)
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        },
         format: output.format,
         color_space: output.color_space,
         width: size.0.max(1),
@@ -1725,14 +1768,120 @@ mod tests {
         let black = draw_offscreen_on(srgb_surface(), &ColorTransform::identity(), &clear, Depth::Eight, Backdrop::Black).expect("an adapter");
         let white = draw_offscreen_on(srgb_surface(), &ColorTransform::identity(), &clear, Depth::Eight, Backdrop::White).expect("an adapter");
 
-        // Black is black, white is white, and the scene is the dark grey the
-        // viewer has always used.
-        assert!(black[0] < 0.01, "the black backdrop came out at {}", black[0]);
+        // Black is black, white is white, and the scene is the near-black
+        // between them that is neither: not black, and nowhere near a grey.
+        assert!(black[0] == 0.0, "the black backdrop came out at {}", black[0]);
         assert!(white[0] > 0.99, "the white backdrop came out at {}", white[0]);
-        assert!(scene[0] > 0.05 && scene[0] < 0.15, "the scene backdrop came out at {}", scene[0]);
+        assert!(scene[0] > 0.002 && scene[0] < 0.01, "the scene backdrop came out at {}", scene[0]);
 
         // And they are actually different, or this test proves nothing.
         assert!(white[0] - black[0] > 0.9, "the backdrops read the same");
+    }
+
+    /// The scene is the colour the reference layout names, on a surface that
+    /// encodes light and on one that does not, and it is the same colour
+    /// whether the window is cleared to it or a transparent pixel shows it.
+    ///
+    /// Read back as the bytes a display is sent. Up to v0.49 the constant and
+    /// the shader agreed with each other and both were wrong: what was written
+    /// down as a dark grey reached the screen as `#555557`, and no test asked
+    /// the screen.
+    #[test]
+    fn the_scene_reaches_the_screen_as_the_colour_it_is_written_as() {
+        let [r, g, b] = SCENE;
+        // The surfaces here are `Bgra8*`, so the bytes arrive blue first.
+        let expected = [b, g, r];
+        for output in [srgb_surface(), plain_surface()] {
+            let Some(cleared) = clear_offscreen(output) else {
+                eprintln!("skipping: no graphics adapter here");
+                return;
+            };
+            let shown = draw_offscreen_on(output, &ColorTransform::identity(), &[0, 0, 0, 0], Depth::Eight, Backdrop::Scene).expect("an adapter");
+            for (index, byte) in expected.into_iter().enumerate() {
+                assert!(
+                    cleared[index].abs_diff(byte) <= 1,
+                    "{:?} was cleared to {cleared:?}, not to {expected:?}",
+                    output.format
+                );
+                // The helper hands an `*Srgb` target back as light.
+                let encoded = f64::from(byte) / 255.0;
+                let wanted = if output.encodes_srgb() { light_of(encoded) } else { encoded };
+                assert!(
+                    (f64::from(shown[index]) - wanted).abs() < 0.004,
+                    "{:?} shows {shown:?} through a transparent pixel, not {expected:?}",
+                    output.format
+                );
+            }
+        }
+    }
+
+    /// Clear a one-pixel target the way a frame clears the window, and read
+    /// back the bytes.
+    fn clear_offscreen(output: Output) -> Option<[u8; 4]> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let extent = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: output.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(scene_on(output)),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            extent,
+        );
+        queue.submit(Some(encoder.finish()));
+        readback.map_async(wgpu::MapMode::Read, .., |_| {});
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .ok()?;
+        let bytes = readback.slice(..).get_mapped_range().ok()?.to_vec();
+        Some([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
     /// The checkerboard has to actually be a checkerboard: two greys
@@ -2524,7 +2673,7 @@ mod tests {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(BACKGROUND),
+                        load: wgpu::LoadOp::Clear(scene_on(output)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2847,7 +2996,7 @@ mod tests {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(BACKGROUND),
+                        load: wgpu::LoadOp::Clear(scene_on(output)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -3116,7 +3265,7 @@ mod tests {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(BACKGROUND),
+                        load: wgpu::LoadOp::Clear(scene_on(output)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],

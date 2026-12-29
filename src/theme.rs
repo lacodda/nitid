@@ -23,9 +23,10 @@
 //!   accent there would be a lie about the file.
 //!
 //! The scene behind the picture is not here at all: it is the renderer's
-//! (`gpu::BACKGROUND`), a neutral grey on purpose. A tint of the accent under a
-//! photograph would shift how its colours are judged, and honest colour is
-//! the one promise this product makes before any other.
+//! (`gpu::SCENE`), a near-black that is the same in both themes. A light
+//! ground, or a tint of the accent, under a photograph would shift how its
+//! colours are judged, and honest colour is the one promise this product makes
+//! before any other.
 
 use egui::{Color32, CornerRadius, Stroke};
 
@@ -143,24 +144,90 @@ pub fn contrast(context: &egui::Context) -> Contrast {
 /// left the contrast beside it, so a second flag carried elsewhere could only
 /// disagree with them.
 pub fn palette(ui: &egui::Ui) -> &'static Palette {
-    let (dark, light) = contrast(ui.ctx()).palettes();
-    if ui.visuals().dark_mode { dark } else { light }
+    palette_of(ui.ctx())
 }
+
+/// The same, where there is no `Ui` yet: the frame a popup is drawn on is made
+/// before the popup is.
+pub fn palette_of(context: &egui::Context) -> &'static Palette {
+    let (dark, light) = contrast(context).palettes();
+    if context.theme() == egui::Theme::Dark { dark } else { light }
+}
+
+/// How far off the picture something floats: a menu, or a dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lift {
+    Raise,
+    Float,
+}
+
+/// The shadow under something that floats.
+///
+/// dowel draws two shadows under each, a near one and a far one; egui draws
+/// one, so this is the far one, which is the one that says "above". Black in
+/// the dark, and in the light the violet-grey dowel shades with.
+pub fn shadow(context: &egui::Context, lift: Lift) -> egui::Shadow {
+    let dark = context.theme() == egui::Theme::Dark;
+    let (drop, blur) = match (lift, dark) {
+        (Lift::Raise, true) => (8, 20),
+        (Lift::Raise, false) => (10, 30),
+        (Lift::Float, true) => (18, 44),
+        (Lift::Float, false) => (24, 60),
+    };
+    let color = match (lift, dark) {
+        (Lift::Raise, true) => Color32::from_rgba_unmultiplied_const(0, 0, 0, 92),
+        (Lift::Float, true) => Color32::from_rgba_unmultiplied_const(0, 0, 0, 107),
+        (Lift::Raise, false) => Color32::from_rgba_unmultiplied_const(30, 24, 38, 36),
+        (Lift::Float, false) => Color32::from_rgba_unmultiplied_const(30, 24, 38, 46),
+    };
+    egui::Shadow {
+        offset: [0, drop],
+        blur,
+        spread: 0,
+        color,
+    }
+}
+
+/// Nothing at all: what a control at rest stands on.
+pub const CLEAR: Color32 = Color32::TRANSPARENT;
+
+/// The line between two pictures being compared.
+pub const BETWEEN: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 71);
+
+/// What the window is dimmed with behind a dialog that waits for an answer:
+/// the reference layout's 55% of black, as it has to be written for a GPU to
+/// dim as much as a browser does (see [`over_picture`]).
+pub const SCRIM: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 212);
 
 /// How opaque the chrome is where it lies over the photograph.
 ///
 /// dowel's `raise` is opaque because a card on a web page lies on the page.
 /// nitid's panels lie on a picture, and a little of the picture showing
 /// through is what keeps the chrome reading as "over this" rather than "instead
-/// of this". The value is the one the viewer shipped with; dowel has no token
-/// for a surface over content yet — lyrid made the same one by hand, and this
-/// is the second, which is the line's rule for when it becomes a token.
-const OVER_PICTURE: u8 = 230;
+/// of this". The value is the reference layout's, 94%; dowel has no token for a
+/// surface over content yet — lyrid made the same one by hand, and this is the
+/// second, which is the line's rule for when it becomes a token.
+const OVER_PICTURE: f32 = 0.94;
 
 /// A surface of the chrome, as it is laid over the photograph.
+///
+/// The share is a browser's, and a browser blends the numbers a colour is
+/// written in. The window's surface is blended in light, where six parts in a
+/// hundred of a white sky are brighter than the whole of a dark panel: written
+/// as it stands, 94% let a sunset through the Info panel and its words were
+/// read against it. So a dark surface is given the opacity that leaves of a
+/// white picture what the browser's would. A light one needs nothing: over a
+/// black picture the two come to the same.
 pub fn over_picture(colour: Color32) -> Color32 {
+    let light = |value: f32| egui::ecolor::linear_f32_from_gamma_u8((value * 255.0).round() as u8);
     let [r, g, b, _] = colour.to_srgba_unmultiplied();
-    Color32::from_rgba_unmultiplied(r, g, b, OVER_PICTURE)
+    let level = (f32::from(r) + f32::from(g) + f32::from(b)) / (3.0 * 255.0);
+    let opacity = if level < 0.5 {
+        1.0 - (light(OVER_PICTURE * level + (1.0 - OVER_PICTURE)) - light(level))
+    } else {
+        OVER_PICTURE
+    };
+    Color32::from_rgba_unmultiplied(r, g, b, (opacity * 255.0).round() as u8)
 }
 
 /// The fill of a bar or a panel: dowel's raised surface, over the picture.
@@ -235,7 +302,7 @@ pub const LUMA: Color32 = Color32::from_rgba_unmultiplied_const(240, 240, 245, 2
 /// colour and radius a person sees is then set from the tokens.
 pub fn visuals(palette: &Palette, dark: bool) -> egui::Visuals {
     let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    let control = corner(dowel::radius::MD);
+    let control = corner(dowel::radius::SM);
 
     visuals.hyperlink_color = palette.accent;
     visuals.warn_fg_color = palette.warn;
@@ -247,10 +314,10 @@ pub fn visuals(palette: &Palette, dark: bool) -> egui::Visuals {
     // picture. egui's root fill is only ever drawn where a panel is not, which
     // is exactly where the photograph should be showing.
     visuals.panel_fill = Color32::TRANSPARENT;
-    visuals.window_fill = over_picture(palette.raise);
-    visuals.window_stroke = Stroke::new(1.0, palette.line_2);
+    visuals.window_fill = palette.raise;
+    visuals.window_stroke = Stroke::new(1.0, palette.line);
     visuals.window_corner_radius = PANEL_RADIUS;
-    visuals.menu_corner_radius = control;
+    visuals.menu_corner_radius = corner(dowel::radius::MD);
     visuals.extreme_bg_color = palette.bg;
     visuals.text_edit_bg_color = Some(palette.bg);
     visuals.faint_bg_color = palette.soft;
@@ -265,13 +332,15 @@ pub fn visuals(palette: &Palette, dark: bool) -> egui::Visuals {
     widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.line);
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
 
-    widgets.inactive.bg_fill = palette.soft;
-    widgets.inactive.weak_bg_fill = palette.soft;
-    widgets.inactive.bg_stroke = Stroke::NONE;
+    // A button is outlined on the surface it stands on and washed over under
+    // the pointer; `bg_fill` is what a slider's rail and handle are drawn in.
+    widgets.inactive.bg_fill = palette.line_2;
+    widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    widgets.inactive.bg_stroke = Stroke::new(1.0, palette.line_2);
     widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text);
 
-    widgets.hovered.bg_fill = palette.line_2;
-    widgets.hovered.weak_bg_fill = palette.line_2;
+    widgets.hovered.bg_fill = palette.edge;
+    widgets.hovered.weak_bg_fill = palette.soft;
     widgets.hovered.bg_stroke = Stroke::new(1.0, palette.line_2);
     widgets.hovered.fg_stroke = Stroke::new(1.5, palette.text);
 
@@ -290,35 +359,81 @@ pub fn visuals(palette: &Palette, dark: bool) -> egui::Visuals {
         &mut widgets.open,
     ] {
         state.corner_radius = control;
+        // egui grows a control under the pointer by a point; dowel's stay
+        // where they are.
+        state.expansion = 0.0;
     }
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
 
     visuals
 }
 
+/// The family the names and the headings are set in: the same faces, heavier.
+///
+/// A family of its own because egui draws a weight only as another face. Its
+/// own `strong` is a colour, and in a palette whose text is already the
+/// strongest colour there is it changed nothing: up to v0.49 every name the
+/// chrome meant to stand out looked like the words beside it.
+pub fn strong_family() -> egui::FontFamily {
+    egui::FontFamily::Name("strong".into())
+}
+
 /// The type steps egui draws text in, taken from dowel's scale.
 ///
-/// Body text is dowel's `sm` rather than `base`: a viewer's chrome is read at
-/// a glance over a photograph, the way a status bar is, not as a page.
+/// The words of a menu and a dialog are dowel's `base`, as they are in the
+/// line's other products; what lies over the photograph — the status line, the
+/// panels that read the picture — and the lines that explain are its `sm`.
+/// Anything measurable is set in the monospace at that size too.
 pub fn text_styles() -> std::collections::BTreeMap<egui::TextStyle, egui::FontId> {
     use egui::{FontFamily, FontId, TextStyle};
     [
-        (TextStyle::Small, FontId::new(dowel::text::XS.0, FontFamily::Proportional)),
-        (TextStyle::Body, FontId::new(dowel::text::SM.0, FontFamily::Proportional)),
-        (TextStyle::Button, FontId::new(dowel::text::SM.0, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(dowel::text::SM.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(dowel::text::BASE.0, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(dowel::text::BASE.0, FontFamily::Proportional)),
         (TextStyle::Monospace, FontId::new(dowel::text::SM.0, FontFamily::Monospace)),
-        (TextStyle::Heading, FontId::new(dowel::text::LG.0, FontFamily::Proportional)),
+        (TextStyle::Heading, FontId::new(dowel::text::LG.0, strong_family())),
     ]
     .into()
 }
 
-/// The room inside a button, around its label or glyph.
-///
-/// Held here rather than left to egui: 0.37 doubled its default to make
-/// buttons roomier, which widens every one of the toolbar's buttons and drops
-/// the last groups off a window that held them before. dowel has no spacing
-/// scale to take this from, so the value is the one the chrome was laid out
-/// and measured at.
-pub const BUTTON_PADDING: egui::Vec2 = egui::vec2(4.0, 1.0);
+/// The words of what lies over the photograph: a step smaller, on rows as tall
+/// as the words are.
+pub fn over_photograph(ui: &mut egui::Ui) {
+    let style = ui.style_mut();
+    for name in [egui::TextStyle::Body, egui::TextStyle::Button] {
+        if let Some(font) = style.text_styles.get_mut(&name) {
+            font.size = dowel::text::SM.0;
+        }
+    }
+    style.spacing.interact_size.y = 18.0;
+}
+
+/// Body text in the heavier face, at the size body text is here.
+pub fn strong(ui: &egui::Ui) -> egui::FontId {
+    egui::FontId::new(egui::TextStyle::Body.resolve(ui.style()).size, strong_family())
+}
+
+/// The title of a dialog and of a page in one.
+pub fn heading(ui: &egui::Ui) -> egui::FontId {
+    egui::TextStyle::Heading.resolve(ui.style())
+}
+
+/// The smallest step: a word beside a menu line, and the key at its end.
+pub fn tiny() -> egui::FontId {
+    egui::FontId::proportional(dowel::text::XS.0)
+}
+
+/// The same, for a key.
+pub fn tiny_mono() -> egui::FontId {
+    egui::FontId::monospace(dowel::text::XS.0)
+}
+
+/// The room inside a button, around its label.
+pub const BUTTON_PADDING: egui::Vec2 = egui::vec2(12.0, 6.0);
+
+/// The room between two things in a row, and between two rows.
+pub const ITEM_SPACING: egui::Vec2 = egui::vec2(8.0, 4.0);
 
 /// Both themes of the palette, at the contrast asked for, handed to egui,
 /// which picks between them by the system's setting and switches when it
@@ -332,6 +447,8 @@ pub fn apply(context: &egui::Context, contrast: Contrast) {
         context.style_mut_of(theme, |style| {
             style.text_styles = text_styles();
             style.spacing.button_padding = BUTTON_PADDING;
+            style.spacing.item_spacing = ITEM_SPACING;
+            style.spacing.slider_rail_height = 4.0;
         });
     }
     context.options_mut(|options| options.theme_preference = egui::ThemePreference::System);
@@ -379,6 +496,25 @@ mod tests {
         assert_eq!(dark.widgets.noninteractive.fg_stroke.color, dowel::DARK.text);
         assert_eq!(light.widgets.noninteractive.fg_stroke.color, dowel::LIGHT.text);
         assert_eq!(dark.selection.stroke.color, dowel::DARK.accent);
+    }
+
+    /// What shows of the brightest picture through a panel is what a browser
+    /// would leave of it, though the window blends in light.
+    #[test]
+    fn a_panel_lets_through_as_much_as_the_layout_says() {
+        use egui::ecolor::{gamma_u8_from_linear_f32, linear_f32_from_gamma_u8};
+        for (surface, picture) in [(dowel::DARK.raise, 255u8), (dowel::LIGHT.raise, 0)] {
+            let laid = over_picture(surface);
+            for (channel, solid) in [(laid.r(), surface.r()), (laid.g(), surface.g()), (laid.b(), surface.b())] {
+                let through = 1.0 - f32::from(laid.a()) / 255.0;
+                let seen = gamma_u8_from_linear_f32(linear_f32_from_gamma_u8(channel) + through * linear_f32_from_gamma_u8(picture));
+                let layout = OVER_PICTURE * f32::from(solid) + (1.0 - OVER_PICTURE) * f32::from(picture);
+                assert!(
+                    (f32::from(seen) - layout).abs() <= 4.0,
+                    "a panel of {surface:?} over {picture} is {seen}, not {layout}"
+                );
+            }
+        }
     }
 
     /// The flag that asks is the contrast theme being on. The bits beside it
@@ -435,9 +571,9 @@ mod tests {
     }
 
     /// The padding reaches both themes: a light theme drawn at egui's own
-    /// default would lay the toolbar out wider than the dark one.
+    /// default would lay a dialog out differently from the dark one.
     #[test]
-    fn buttons_keep_the_padding_the_toolbar_was_measured_at() {
+    fn buttons_keep_dowels_padding_in_both_themes() {
         let context = egui::Context::default();
         apply(&context, Contrast::Standard);
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
@@ -448,8 +584,8 @@ mod tests {
     #[test]
     fn controls_take_the_control_radius() {
         let visuals = visuals(&dowel::DARK, true);
-        assert_eq!(visuals.widgets.inactive.corner_radius, CornerRadius::same(9));
-        assert_eq!(dowel::radius::MD, 9.0, "dowel's control radius moved; look at the toolbar before accepting it");
+        assert_eq!(visuals.widgets.inactive.corner_radius, CornerRadius::same(6));
+        assert_eq!(dowel::radius::SM, 6.0, "dowel's control radius moved; look at the toolbar before accepting it");
     }
 
     /// dowel gives a radius in fractional points and egui keeps whole ones:

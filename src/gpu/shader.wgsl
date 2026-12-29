@@ -123,7 +123,9 @@ fn backdrop_at(position: vec2<f32>) -> vec3<f32> {
             return vec3<f32>(1.0);
         }
         default: {
-            return vec3<f32>(0.09, 0.09, 0.10);
+            // sRGB `#0B0E11` as linear light: `SCENE` in `gpu.rs`, which the
+            // window is cleared to. A test reads both back from a frame.
+            return vec3<f32>(0.0033465, 0.0043914, 0.0056054);
         }
     }
 }
