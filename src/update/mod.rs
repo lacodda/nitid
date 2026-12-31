@@ -367,7 +367,7 @@ fn held_can_go(updates: Updates, held: Option<Version>, current: Version, networ
     updates == Updates::Automatic && held.is_some_and(|held| held > current) && network == Network::Open
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
@@ -454,7 +454,7 @@ fn describe(state: &State, current: Version, now: u64) -> String {
 }
 
 /// How long ago, as a person says it.
-fn ago(seconds: u64) -> String {
+pub(crate) fn ago(seconds: u64) -> String {
     let (count, unit) = match seconds {
         0..60 => return "a moment ago".to_string(),
         60..3600 => (seconds / 60, "minute"),

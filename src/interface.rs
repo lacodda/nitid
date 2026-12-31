@@ -602,6 +602,8 @@ pub struct Interface {
     hotkey_status: Option<String>,
     /// How keeping up to date stands, read when the settings open.
     update_status: Option<String>,
+    /// Whether nitid is in the background, read when the settings open.
+    resident_status: Option<String>,
     /// The last thing laid out, kept so an unchanged frame can be skipped.
     last: Option<String>,
 }
@@ -719,6 +721,7 @@ impl Interface {
             hotkey_text: None,
             hotkey_status: None,
             update_status: None,
+            resident_status: None,
             last: None,
         }
     }
@@ -1047,6 +1050,15 @@ impl Interface {
         }
     }
 
+    /// What the settings should say about nitid in the background.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_resident_status(&mut self, status: Option<String>) {
+        if self.resident_status != status {
+            self.resident_status = status;
+            self.owed_frame = true;
+        }
+    }
+
     /// Whether the colour passport is showing.
     ///
     /// Asked by the application before it builds one: the profiles are only
@@ -1191,6 +1203,7 @@ impl Interface {
         let mut hotkey_text = self.hotkey_text.take();
         let hotkey_status = self.hotkey_status.clone();
         let update_status = self.update_status.clone();
+        let resident_status = self.resident_status.clone();
         // The texture the minimap draws, kept across frames: uploading a copy
         // of the picture on every frame would put a texture upload inside a
         // drag, which is exactly where the viewer must not spend anything.
@@ -1295,6 +1308,7 @@ impl Interface {
                     &mut hotkey_text,
                     hotkey_status.as_deref(),
                     update_status.as_deref(),
+                    resident_status.as_deref(),
                     &mut check_updates,
                 );
             }
@@ -1529,7 +1543,7 @@ impl Interface {
                 "|{:?}|{:?}|{:?}",
                 status.recent.as_ref().map(|recents| (recents.version, recents.selected)),
                 self.hotkey_text,
-                (&self.hotkey_status, &self.update_status)
+                (&self.hotkey_status, &self.update_status, &self.resident_status)
             )
             // The crop box, rounded to a tenth of a point. This is what makes
             // a crop drag ask for frames: nothing else in the digest moves
@@ -3749,6 +3763,7 @@ fn settings_dialog(
     hotkey_text: &mut Option<String>,
     hotkey_status: Option<&str>,
     update_status: Option<&str>,
+    resident_status: Option<&str>,
     check_updates: &mut bool,
 ) -> bool {
     // A fixed size rather than whatever the tallest section wants: the
@@ -3812,7 +3827,7 @@ fn settings_dialog(
                                     Section::Tools => tools_section(ui, &mut config.tools),
                                     Section::Sending => sending_section(ui, &mut config.sending),
                                     Section::Desktop => desktop_section(ui, &mut config.wallpaper, wallpaper, stop),
-                                    Section::Updates => updates_section(ui, &mut config.updates, update_status, check_updates),
+                                    Section::Updates => updates_section(ui, &mut config.updates, update_status, resident_status, check_updates),
                                 })
                                 .inner
                         })
@@ -4060,7 +4075,7 @@ fn opening_section(ui: &mut egui::Ui, behaviour: &mut Behaviour, hotkey_text: &m
 ///
 /// Says everything that leaves the machine, here where the switch is: anyone
 /// wondering whether to leave this on is owed that sentence.
-fn updates_section(ui: &mut egui::Ui, updates: &mut Updates, status: Option<&str>, check: &mut bool) -> bool {
+fn updates_section(ui: &mut egui::Ui, updates: &mut Updates, status: Option<&str>, resident: Option<&str>, check: &mut bool) -> bool {
     let mut edited = false;
     title(ui, "Updates");
 
@@ -4088,6 +4103,13 @@ fn updates_section(ui: &mut egui::Ui, updates: &mut Updates, status: Option<&str
         ui,
         "Off, nitid asks nobody anything until you do: with the button above, or with `nitid update` in a terminal.",
     );
+
+    // The part that does the asking, and that answers Explorer's space bar.
+    if let Some(resident) = resident {
+        subtitle(ui, "In the background");
+        ui.add_space(4.0);
+        ui.label(resident);
+    }
 
     edited
 }
@@ -6327,6 +6349,10 @@ pub(crate) mod tests {
         settings.interface.set_update_status(Some(
             "This is v0.42.0. The last update did not go through: the new copy did not work there, and the old one was put back".to_string(),
         ));
+        settings.interface.set_resident_status(Some(
+            "nitid is not in the background, so Space in Explorer does nothing: it was told to quit from its icon 12 minutes ago. It is back when you next sign in, or at once with `nitid install`."
+                .to_string(),
+        ));
         settings.size = egui::vec2(800.0, 600.0);
         settings.look();
         let seen = settings.look();
@@ -6345,6 +6371,8 @@ pub(crate) mod tests {
             "no picture or file name ever leaves this machine",
             "nitid asks nobody anything until you do",
             "did not go through",
+            "In the background",
+            "told to quit from its icon",
         ] {
             let bounds = seen.says(words).unwrap_or_else(|| panic!("the page does not say `{words}`"));
             assert!(dialog.expand(1.0).contains_rect(bounds), "`{words}` at {bounds:?} leaves the dialog {dialog:?}");

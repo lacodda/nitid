@@ -340,6 +340,10 @@ enum Command {
     /// `update`.
     #[cfg(windows)]
     Update(update::Asked),
+    /// Whether nitid is in the background, and what became of the last presses
+    /// of the space bar in Explorer. See `resident::status`.
+    #[cfg(windows)]
+    Status,
     /// Be a new release, installing itself. Not typed: an older copy starts
     /// its download this way.
     ApplyUpdate,
@@ -411,6 +415,11 @@ pub fn run(windowed: bool) -> ExitCode {
         Command::Convert(asked) => convert::command(asked),
         #[cfg(windows)]
         Command::Update(asked) => update::command(asked),
+        #[cfg(windows)]
+        Command::Status => {
+            resident::command();
+            Ok(())
+        }
         #[cfg(windows)]
         Command::ApplyUpdate => update::apply(),
         #[cfg(not(windows))]
@@ -530,6 +539,11 @@ fn parse(args: impl Iterator<Item = OsString>) -> Command {
                 Err(error) => Command::Mistake(format!("{error:#}")),
             }
         }
+        #[cfg(windows)]
+        Some("status") => match args.next() {
+            None => Command::Status,
+            Some(other) => Command::Mistake(format!("`nitid status` takes nothing more, not `{}`", other.to_string_lossy())),
+        },
         Some("wallpaper") => {
             let rest: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
             match wallpaper::Asked::parse(&rest) {
@@ -584,6 +598,7 @@ Usage:
   nitid install
   nitid uninstall
   nitid update [--check]
+  nitid status
   nitid wallpaper [FOLDER] [--every 30m] [--only PATTERN] [--fit fill|fit]
   nitid wallpaper next | off
   nitid info FILE... [--json]
@@ -603,6 +618,8 @@ Commands:
   update        ask GitHub for the newest release and install it now, whatever
                 the settings say about doing so on its own. --check only says
                 whether there is one
+  status        whether nitid is in the background, and what became of the
+                last presses of the space bar in Explorer
   wallpaper     change the desktop's picture from FOLDER on a schedule, every
                 30 minutes unless --every says otherwise (5m, 2h, 1d). --only
                 takes names matching a pattern such as *.png; --fit fill

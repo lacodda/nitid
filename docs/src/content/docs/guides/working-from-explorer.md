@@ -57,6 +57,30 @@ Apps → Startup**, where Windows lists everything that starts with you. After
 **Quit** it is back at the next sign-in, or at once with `nitid install`.
 `nitid uninstall` stops it and removes the entry.
 
+If it stops by itself, the next picture you open brings it back. What you chose
+stays as you chose it: a **Quit**, or the switch in *Startup*, is not undone.
+
+## When Space shows nothing
+
+`nitid status` in a terminal says whether nitid is in the background, and if it
+is not, why. Under that are the last eight presses of **Space** in Explorer and
+what became of each:
+
+```
+$ nitid status
+nitid is in the background, and Space in Explorer shows the picture. It started 3 hours ago.
+This is v0.51.0, the latest 2 hours ago.
+
+The last presses of Space in Explorer:
+  a moment ago   no file was selected
+  4 minutes ago  shown
+```
+
+*Settings → Updates* in the viewer says the first part too. The presses are kept
+in one small file on this machine, `%LOCALAPPDATA%\lacodda\nitid\resident`,
+without the name or the place of any file, and only the presses in Explorer: a
+space typed anywhere else is not written down.
+
 Only Explorer and the desktop are heard. Other file managers, and the *Open*
 and *Save* dialogs of other programs, are lists of files Explorer does not
 answer for.

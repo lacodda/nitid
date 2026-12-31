@@ -100,6 +100,39 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// The name nitid's entry carries there, and in Settings > Apps > Startup.
 const RUN_VALUE: &str = "nitid";
 
+/// Where Windows keeps its own switches for those entries.
+const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+/// Whether nitid starts when its person signs in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SignIn {
+    Starts,
+    /// The entry is there, and *Settings > Apps > Startup* has it off.
+    SwitchedOff,
+    NoEntry,
+}
+
+/// Read what starts at sign-in, and Windows' switch for it.
+pub fn sign_in() -> SignIn {
+    let Ok(hive) = hive() else {
+        return SignIn::NoEntry;
+    };
+    if hive.open(RUN_KEY).and_then(|run| run.get_string(RUN_VALUE)).is_err() {
+        return SignIn::NoEntry;
+    }
+    let switch = hive.open(APPROVED_KEY).and_then(|approved| approved.get_value(RUN_VALUE));
+    match switch {
+        Ok(switch) if switched_off(&switch) => SignIn::SwitchedOff,
+        _ => SignIn::Starts,
+    }
+}
+
+/// Read one of Windows' switches: twelve bytes, of which the first says off by
+/// its lowest bit and the rest when it was turned.
+fn switched_off(switch: &[u8]) -> bool {
+    switch.first().is_some_and(|first| first & 1 == 1)
+}
+
 /// What the sign-in entry runs: the resident, from the installed copy.
 fn resident_command(exe: &str) -> String {
     format!("\"{exe}\" {}", crate::RESIDENT_ARGUMENT)
@@ -621,8 +654,10 @@ pub fn uninstall() -> Result<()> {
         }
     }
 
-    // What the updater keeps, and whatever it left unpacked.
+    // What the updater keeps, and whatever it left unpacked; and what the
+    // resident left word of.
     crate::update::remove_everything();
+    crate::resident::forget();
 
     let running = env::current_exe().unwrap_or_default();
     let mut removed = false;
@@ -1278,6 +1313,17 @@ mod tests {
             crate::parse(["--resident"].into_iter().map(std::ffi::OsString::from)),
             crate::Command::Resident
         ));
+    }
+
+    /// The bytes Windows 11 writes for an entry switched on, switched off, and
+    /// on again.
+    #[test]
+    fn windows_own_switch_is_read() {
+        assert!(!switched_off(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(switched_off(&[3, 0, 0, 0, 0x4b, 0x1c, 0xd8, 0x66, 0x2f, 0x76, 0xdc, 0x01]));
+        assert!(!switched_off(&[6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(switched_off(&[7, 0, 0, 0, 0x4b, 0x1c, 0xd8, 0x66, 0x2f, 0x76, 0xdc, 0x01]));
+        assert!(!switched_off(&[]), "an entry with no switch starts");
     }
 
     /// The registration covers exactly what the build can open, so a version

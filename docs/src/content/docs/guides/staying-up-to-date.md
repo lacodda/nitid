@@ -47,7 +47,8 @@ you ask, and `nitid update --check` only says whether there is something newer.
 So does **Check for updates** on the icon's menu.
 
 If you have stopped nitid in the background with **Quit**, or switched it off in
-*Settings → Apps → Startup*, nothing asks until it is running again.
+*Settings → Apps → Startup*, nothing asks until it is running again. `nitid
+status` says whether it is.
 
 ## What an update leaves alone
 

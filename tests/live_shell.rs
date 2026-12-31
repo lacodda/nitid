@@ -328,13 +328,15 @@ fn a_look_at_an_open_window_leaves_it_open() {
 #[test]
 fn one_resident_at_a_time_and_gone_when_told() {
     let id = instance_id("resident");
+    let data = tempfile::tempdir().expect("a place for what it leaves word of");
     let resident = || {
-        Command::new(binary("nitidw.exe"))
+        common::keep_data_in(&mut Command::new(binary("nitidw.exe")), data.path())
             .arg("--resident")
             .env("NITID_INSTANCE_ID", &id)
             .spawn()
             .expect("starting the resident")
     };
+    let word = || std::fs::read_to_string(data.path().join("lacodda").join("nitid").join(format!("resident{id}"))).unwrap_or_default();
 
     let mut first = Running(resident());
     let deadline = Instant::now() + PATIENCE;
@@ -359,6 +361,7 @@ fn one_resident_at_a_time_and_gone_when_told() {
     );
     let status = ends_within(&mut first.0, PATIENCE).expect("the resident did not go when told");
     assert!(status.success(), "the resident ended badly: {status:?}");
+    assert!(word().contains("how = told"), "it left no word of how it went: {:?}", word());
     assert!(!nitid::testing::resident_running(&id));
     assert!(!nitid::testing::stop_resident(&id).expect("asking again"), "a resident was stopped twice");
 }

@@ -1684,7 +1684,10 @@ impl App {
     /// schedule is doing.
     fn settings_opened(&mut self) {
         #[cfg(windows)]
-        self.interface.set_update_status(Some(crate::update::status()));
+        {
+            self.interface.set_update_status(Some(crate::update::status()));
+            self.interface.set_resident_status(Some(crate::resident::standing()));
+        }
         self.config.wallpaper = crate::wallpaper::Settings::load();
         self.wallpaper_written = self.config.wallpaper.clone();
         let proxy = self.proxy.clone();
@@ -5707,6 +5710,11 @@ impl App {
             startup::first_pixels();
             if startup::exit_after_first_frame() {
                 event_loop.exit();
+            } else {
+                // There is a picture to look at; whatever this costs, it costs
+                // nobody a wait.
+                #[cfg(windows)]
+                crate::resident::bring_back();
             }
             // The idle gate: sit with the picture up for a while and quit, so
             // the layouts made in that window can be counted. Armed once —

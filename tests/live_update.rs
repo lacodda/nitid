@@ -480,6 +480,71 @@ fn an_update_brings_the_thumbnails_to_a_copy_without_them() {
     });
 }
 
+/// A resident that is gone and that nobody sent away is brought back by the
+/// next picture opened; one a person sent away is not. `nitid status` says
+/// which it will be.
+#[test]
+fn a_picture_brings_back_a_resident_nobody_sent_away() {
+    let stand = Stand::new("back");
+    stand.settings("updates = off\n");
+    stand.install_this_build();
+    until("install did not start the resident", || stand.resident_running());
+    let word = stand.dir.path().join("lacodda").join("nitid").join(format!("resident{}", stand.tag));
+    until("the resident left no word of itself", || word.exists());
+    let status = || {
+        let output = stand.installed_copy(&["status"]);
+        assert!(output.status.success(), "{}", said(&output));
+        said(&output)
+    };
+    assert!(status().contains("nitid is in the background"), "{}", status());
+
+    let photo = stand.dir.path().join("a.png");
+    image::RgbImage::from_pixel(48, 32, image::Rgb([90, 160, 128]))
+        .save(&photo)
+        .expect("writing a picture");
+    let opened = || {
+        Parked(
+            stand
+                .command(&stand.installed().join("nitidw.exe"))
+                .arg(&photo)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("opening a picture"),
+        )
+    };
+    // As long as it takes a viewer to have opened and to have looked.
+    let looked = Duration::from_secs(6);
+
+    // Quit from its icon. The menu cannot be pressed from here, so the word it
+    // leaves is written instead.
+    stand.stop_resident();
+    let left = fs::read_to_string(&word).expect("the word it left");
+    assert!(left.contains("how = told"), "{left}");
+    fs::write(&word, left.replace("how = told", "how = quit")).expect("writing it anew");
+    assert!(status().contains("told to quit"), "{}", status());
+    {
+        let _viewer = opened();
+        std::thread::sleep(looked);
+        assert!(!stand.resident_running(), "a picture opened undid Quit");
+    }
+
+    // Killed: it leaves the word of a resident that is running.
+    let running: String = left
+        .lines()
+        .filter(|line| !line.starts_with("ended") && !line.starts_with("how"))
+        .fold(String::new(), |all, line| all + line + "\n");
+    fs::write(&word, running).expect("writing it anew");
+    assert!(status().contains("brings it back"), "{}", status());
+    let _viewer = opened();
+    until("the resident was not brought back", || stand.resident_running());
+    until("the resident brought back left no word", || {
+        !fs::read_to_string(&word).unwrap_or_default().contains("ended")
+    });
+    assert!(status().contains("nitid is in the background"), "{}", status());
+}
+
 /// What a person took away stays away. An install puts these back because
 /// someone ran it; an update runs with nobody asking. Quitting the resident is
 /// one of them: someone who quit it and then asked for an update asked for an

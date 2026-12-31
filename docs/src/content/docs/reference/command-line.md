@@ -1,6 +1,6 @@
 ---
 title: Command line
-description: Every command nitid takes from a prompt - opening pictures, installing, updating, the desktop's picture, describing pictures and converting them.
+description: Every command nitid takes from a prompt - opening pictures, installing, updating, how nitid in the background is, the desktop's picture, describing pictures and converting them.
 ---
 
 Run these with `nitid`, the console binary. `nitidw` is the one Explorer
@@ -11,6 +11,7 @@ nitid [FILE...]
 nitid install
 nitid uninstall
 nitid update [--check]
+nitid status
 nitid wallpaper [FOLDER] [--every 30m] [--only PATTERN] [--fit fill|fit]
 nitid wallpaper next | off
 nitid info FILE... [--json]
@@ -27,6 +28,14 @@ doing so on its own. `--check` only says whether there is one, and changes
 nothing. It runs from the installed copy; any other copy says so and stops,
 because replacing an install from somewhere else is what `nitid install` is for.
 See [Staying up to date](/nitid/guides/staying-up-to-date/).
+
+## `nitid status`
+
+Whether nitid is in the background, answering **Space** in Explorer and keeping
+itself up to date, and if it is not, why not and what brings it back. Then how
+the last look for a newer release went, and what became of the last few presses
+of **Space** in Explorer. It changes nothing. See
+[When Space shows nothing](/nitid/guides/working-from-explorer/#when-space-shows-nothing).
 
 ## Naming pictures
 

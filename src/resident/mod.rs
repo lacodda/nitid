@@ -23,10 +23,12 @@
 
 mod explorer;
 mod keys;
+mod record;
+mod status;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM};
@@ -42,10 +44,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowThreadProcessId, HICON, IMAGE_ICON, IsWindow, LR_DEFAULTCOLOR, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WNDCLASSW,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL,
+    WNDCLASSW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use self::explorer::Miss;
+use self::record::{End, Record};
 use crate::single::{self, Kind};
 
 /// The message the notification-area icon sends its window.
@@ -72,6 +77,9 @@ static CHECK: OnceLock<Sender<()>> = OnceLock::new();
 
 /// What the updater's thread last had to say, for the window's thread to show.
 static SAID: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// How the resident is ending, said before its window goes.
+static ENDING: Mutex<Option<End>> = Mutex::new(None);
 
 /// Where a click on the notification on screen leads, if anywhere.
 static CLICK_LEADS_TO: Mutex<Option<String>> = Mutex::new(None);
@@ -165,11 +173,20 @@ fn serve() -> Result<()> {
 
     add_icon(window);
     let listening = keys::listen(window);
-    if let Err(error) = &listening {
-        // A resident that cannot hear the keyboard still has its icon, which
-        // is how this is said; the log line is for whoever runs it by hand.
-        eprintln!("nitid: {error:#}");
+    // A resident that cannot hear the keyboard still has its icon and its
+    // updates, and `nitid status` says the rest.
+    let deaf = listening.as_ref().err().map(|error| format!("{error:#}"));
+    if let Some(why) = &deaf {
+        eprintln!("nitid: {why}");
     }
+    Record {
+        started: Some(crate::update::now()),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        ended: None,
+        deaf,
+        ..Record::load()
+    }
+    .save();
 
     keep_up_to_date(window);
 
@@ -303,7 +320,11 @@ fn taskbar_created() -> u32 {
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         keys::WM_LOOK => {
-            look(HWND(wparam.0 as *mut _));
+            if let Some(outcome) = look(HWND(wparam.0 as *mut _)) {
+                let mut record = Record::load();
+                record.looked(crate::update::now(), outcome);
+                record.save();
+            }
             LRESULT(0)
         }
         WM_TRAY => {
@@ -335,7 +356,14 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             LRESULT(0)
         }
+        // Windows ends this process once it has heard back from every window,
+        // so what is to be left behind is left now.
+        WM_ENDSESSION if wparam.0 != 0 => {
+            left(End::Session);
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            left(lock(&ENDING).take().unwrap_or(End::Told));
             remove_icon(window);
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -380,6 +408,7 @@ fn menu(window: HWND, at: WPARAM) {
                 }
             }
             MENU_QUIT => {
+                *lock(&ENDING) = Some(End::Quit);
                 let _ = DestroyWindow(window);
             }
             _ => {}
@@ -387,27 +416,66 @@ fn menu(window: HWND, at: WPARAM) {
     }
 }
 
+/// Leave word of how the resident went.
+fn left(how: End) {
+    Record {
+        ended: Some((crate::update::now(), how)),
+        ..Record::load()
+    }
+    .save();
+}
+
+/// Forget what the resident left word of.
+pub fn forget() {
+    record::remove();
+}
+
 /// The space bar was pressed in front of `front` in a way that asks for a
 /// look: if that is Explorer with pictures selected, show them.
-fn look(front: HWND) {
-    let Ok(selection) = explorer::selected_in(front) else {
-        return;
+///
+/// Returns what became of it, for `nitid status` - and nothing for a press
+/// anywhere but in Explorer, which is not to be written down.
+fn look(front: HWND) -> Option<String> {
+    let selection = match explorer::selected_in(front) {
+        Ok(selection) => selection,
+        Err(Miss::NotExplorer) => return None,
+        Err(miss) => return Some(said_of(&miss)),
     };
     let Some(wanted) = worth_a_look(selection.paths.clone()) else {
-        return;
+        return Some("what was selected is not a picture nitid opens".to_string());
     };
     // Started by Explorer, the viewer is started by the window in front,
     // which is what lets it come forward — and, as a messenger, hand that on
     // to a window already open. See `explorer`.
     if let (Some(viewer), Some(arguments)) = (viewer(), peek_arguments(&wanted)) {
         match selection.start(&viewer, &arguments) {
-            Ok(()) => return,
-            Err(error) => eprintln!("nitid: {error:#}"),
+            Ok(()) => return Some("shown".to_string()),
+            Err(error) => {
+                eprintln!("nitid: {error:#}");
+                hand_over(&wanted);
+                return Some(format!("shown, perhaps behind this window: Explorer would not start the viewer ({error:#})"));
+            }
         }
     }
-    // Explorer would not start it, or the selection is too long for a
-    // command line: shown all the same, if behind.
+    // The selection is too long for a command line: shown all the same, if
+    // behind.
     hand_over(&wanted);
+    Some("shown, perhaps behind this window: the selection is too long for Explorer to pass on".to_string())
+}
+
+/// Why a press showed nothing, in words.
+fn said_of(miss: &Miss) -> String {
+    match miss {
+        Miss::NotExplorer => "the window in front was not Explorer".to_string(),
+        Miss::Moved => "another window had come to the front".to_string(),
+        // The classes are what a report of a new Explorer needs, and say
+        // nothing of anybody's files.
+        Miss::Elsewhere(chain) if chain.is_empty() => "nothing in the window had the keyboard".to_string(),
+        Miss::Elsewhere(chain) => format!("the keyboard was not in the list of files but in {}", chain.join(" < ")),
+        Miss::Typing => "a name was being typed".to_string(),
+        Miss::NoView => "Explorer did not say what is selected".to_string(),
+        Miss::Nothing => "no file was selected".to_string(),
+    }
 }
 
 /// The longest command line a look is started with.
@@ -558,6 +626,52 @@ pub fn detached(exe: &Path, arguments: &[&str]) -> Result<()> {
         let _ = CloseHandle(process.hThread);
     }
     Ok(())
+}
+
+/// Bring the resident back if it is gone and nobody sent it away.
+///
+/// Asked by a viewer with its picture already on screen, on a thread of its own:
+/// it is no part of showing one. Explorer starts it, so that it owes nothing to
+/// the program the viewer was started from - not a job object that would end it
+/// with that program, and not the rights of an administrator. With no Explorer
+/// to ask there is no space bar in it to answer either.
+///
+/// Once in a viewer's life. Someone who sends it away while a picture is open
+/// is not to see it return with the next one.
+pub fn bring_back() {
+    static ASKED: Once = Once::new();
+    ASKED.call_once(bring_back_now);
+}
+
+fn bring_back_now() {
+    let _ = std::thread::Builder::new().name("nitid-resident".into()).spawn(|| {
+        if !status::Facts::read().comes_back() {
+            return;
+        }
+        let Ok(exe) = crate::install::installed_executable().map(|exe| exe.with_file_name("nitidw.exe")) else {
+            return;
+        };
+        // A test's resident is told whose it is by the environment, which
+        // Explorer would not pass on.
+        let started = if single::instance_tag().is_empty() {
+            explorer::start_from_the_desktop(&exe, crate::RESIDENT_ARGUMENT)
+        } else {
+            detached(&exe, &[crate::RESIDENT_ARGUMENT])
+        };
+        if let Err(error) = started {
+            eprintln!("nitid: could not start nitid in the background: {error:#}");
+        }
+    });
+}
+
+/// `nitid status`.
+pub fn command() {
+    crate::console::say!("{}", status::Facts::read().report(&crate::update::status()));
+}
+
+/// How the resident is, in a sentence, for the settings.
+pub fn standing() -> String {
+    status::Facts::read().sentence()
 }
 
 /// Tell a running resident to go, and wait until it has.

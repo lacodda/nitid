@@ -284,6 +284,19 @@ impl Selection {
     }
 }
 
+/// Have the Explorer that is the desktop start a program nobody is waiting to
+/// see. Called on a thread that has not entered COM.
+pub fn start_from_the_desktop(exe: &Path, arguments: &str) -> Result<()> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().context("entering COM")?;
+    let started = desktop_view()
+        .context("there is no desktop to start it from")
+        .and_then(|view| start_from(&view, exe, arguments, SW_SHOWNORMAL.0));
+    unsafe { CoUninitialize() };
+    started
+}
+
 /// Have the Explorer behind `view` start a program, shown as `show` says.
 fn start_from(view: &IShellView, exe: &Path, arguments: &str, show: i32) -> Result<()> {
     // Asked for as a dispatch object and only then for the dual interface:

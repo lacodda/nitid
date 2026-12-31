@@ -143,3 +143,30 @@ and what is selected answers alone.
 the machine it runs on, gives a dozen rows the keyboard in turn and asks which
 file it is, before the page hears a space and after. It prints how many were
 right and no names.
+
+**The resident leaves word of itself.** It has no window to say no in, so a
+press that showed nothing looked the same whatever the reason: "sometimes it
+works" was all anybody could report. It now keeps one small file beside the
+updater's: when it started and as which version, how it ended, why it cannot
+hear the keyboard if it cannot, and what became of the last eight presses in
+Explorer. `nitid status` and *Settings → Updates* read it. No path and no file
+name goes in, and a press anywhere but in Explorer is not written down at all:
+every space typed on the machine passes the hook, and when somebody types is
+nobody's business.
+
+**A resident nobody sent away comes back.** A viewer with its first picture on
+screen looks, on a thread of its own, whether the resident is there. Gone
+without a word, gone with the last session, or stopped by an install that did
+not start it again, it is started. *Quit* on its icon, Windows' switch for
+what starts at sign-in and an entry taken out are a person's choices, and
+opening a picture does not undo them. Explorer starts it, not the viewer: a
+viewer started from an elevated terminal, or from a program whose job object
+ends its children with it, would hand both on. In the two minutes after an
+install or an update stopped it nothing is started, for the files are being
+replaced.
+
+**The hook is put in place anew every minute.** Windows takes a hook out
+without a word once it has been late a few times, which on a busy machine is
+nobody's fault, and there is no asking whether it has. A new one costs nothing
+and takes the old one's place from inside the loop that serves both, so no key
+is missed or heard twice.
