@@ -735,7 +735,7 @@ mod tests {
             };
             let found = asked();
             let _ = unsafe { window.1.Quit() };
-            println!("{page}: {found:?}");
+            eprintln!("{page}: {found:?}");
             if !found.is_some_and(|(right, tried, _)| tried > 0 && right == tried) {
                 short.push(page);
             }
