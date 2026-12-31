@@ -14,6 +14,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows_registry::{CURRENT_USER, Key, Type};
@@ -583,10 +584,61 @@ fn sweep_retired_in(dir: &Path) {
     }
 }
 
-/// The same, in the installed copy's directory.
+/// The same, in the installed copy's directory, and what an uninstall left in
+/// the temporary folder.
 pub fn sweep_retired() {
     if let Ok(dir) = install_dir() {
         sweep_retired_in(&dir);
+    }
+    for entry in fs::read_dir(env::temp_dir()).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(TAKEN_AWAY) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// What the name of a file begins with once it was taken away while in use.
+const TAKEN_AWAY: &str = "nitid-removed-";
+
+/// How long a file nobody lets go of is waited for.
+const IN_USE: Duration = Duration::from_secs(3);
+
+/// What became of a file of the program that was to go.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Gone {
+    Deleted,
+    /// Something runs from it. It is in the temporary folder, for Windows to
+    /// clear.
+    InUse,
+}
+
+/// Take a file of the program out of its folder, whether or not it is in use.
+///
+/// Windows locks a running image against being deleted, but not against being
+/// moved. Uninstalling is most often asked of the very copy being uninstalled,
+/// and a viewer may be open beside it: left under another name in the
+/// program's folder, either would stay there for good, since nothing comes
+/// back to a program that was removed.
+///
+/// What has the file open only to read it, a virus scanner or an indexer,
+/// stops both for a moment, and is waited for.
+pub(crate) fn take_away(target: &Path) -> Result<Gone> {
+    let name = target.file_name().context("a file with no name")?.to_string_lossy();
+    let aside = env::temp_dir().join(format!("{TAKEN_AWAY}{}-{name}", std::process::id()));
+    let deadline = Instant::now() + IN_USE;
+    loop {
+        let Err(error) = fs::remove_file(target) else {
+            return Ok(Gone::Deleted);
+        };
+        // The temporary folder may be on another disk, which a running image
+        // cannot move to.
+        if fs::rename(target, &aside).is_ok() || retire(target).is_ok() {
+            return Ok(Gone::InUse);
+        }
+        if Instant::now() >= deadline {
+            return Err(error).with_context(|| format!("removing {}", target.display()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -659,40 +711,23 @@ pub fn uninstall() -> Result<()> {
     crate::update::remove_everything();
     crate::resident::forget();
 
-    let running = env::current_exe().unwrap_or_default();
-    let mut removed = false;
-    let mut deferred = false;
-
-    for name in EXECUTABLES {
-        let target = dir.join(name);
-        if !target.exists() {
-            continue;
-        }
-
-        if same_file(&running, &target) {
-            // A running executable cannot delete itself; renaming it out of
-            // the way lets the next install write a clean copy, and the next
-            // one sweeps the stale name.
-            retire(&target)?;
-            deferred = true;
-        } else {
-            fs::remove_file(&target).with_context(|| format!("removing {}", target.display()))?;
-            removed = true;
-        }
-    }
-
-    if !removed && !deferred {
+    let installed: Vec<PathBuf> = EXECUTABLES.iter().map(|name| dir.join(name)).filter(|target| target.exists()).collect();
+    if installed.is_empty() {
         crate::console::say!("Nothing installed in {}", dir.display());
         return Ok(());
     }
-
-    if deferred {
-        crate::console::say!("Marked the running executable for removal on exit");
+    for target in &installed {
+        if take_away(target)? == Gone::InUse {
+            let name = target.file_name().unwrap_or_default().to_string_lossy();
+            crate::console::say!("Moved {name}, which is running, to the temporary folder for Windows to clear");
+        }
     }
     sweep_retired_in(&dir);
     // Only succeeds once the directory is empty, which is the point.
-    let _ = fs::remove_dir(&dir);
-    crate::console::say!("Removed {}", dir.display());
+    match fs::remove_dir(&dir) {
+        Ok(()) => crate::console::say!("Removed {}", dir.display()),
+        Err(_) => crate::console::say!("Removed nitid from {}, where other files are left", dir.display()),
+    }
 
     Ok(())
 }
@@ -1464,6 +1499,37 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(fs::read_to_string(&second).unwrap(), "second");
         drop(holding);
+    }
+
+    /// A scanner reads a new program for a moment, and neither deleting nor
+    /// moving it works until it is done.
+    #[test]
+    fn a_file_read_for_a_moment_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nitidw.exe");
+        fs::write(&target, "a program").unwrap();
+        let holding = deny_deletion(&target);
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(holding);
+        });
+
+        assert_eq!(take_away(&target).expect("taking the file away"), Gone::Deleted);
+        assert!(!target.exists());
+        reader.join().unwrap();
+    }
+
+    /// One nobody lets go of is said, with its name, and not waited for long.
+    #[test]
+    fn a_file_held_for_good_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nitidw.exe");
+        fs::write(&target, "a program").unwrap();
+        let _holding = deny_deletion(&target);
+
+        let error = take_away(&target).expect_err("it is still held");
+        assert!(format!("{error:#}").contains("nitidw.exe"), "{error:#}");
+        assert!(target.exists());
     }
 
     /// A file opened the way the system holds an image: readable, and not

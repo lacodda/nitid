@@ -49,7 +49,9 @@ Default apps*.
 `nitid uninstall` stops nitid in the background and removes the files, the
 registration, the folder menu, the thumbnails, the sign-in entry, the `PATH`
 entry, the desktop shortcut, what the updater keeps, and the desktop picture's schedule if
-one is running.
+one is running. Windows does not delete a program that is running, so a viewer
+left open, and the copy asked to uninstall itself, are moved to the temporary
+folder instead.
 
 ## The first minute
 

@@ -75,10 +75,9 @@ pub fn uninstall(dir: &Path) -> Result<()> {
     install::announce_association_change();
 
     let target = dir.join(FILE);
-    if target.exists() && fs::remove_file(&target).is_err() {
-        // Explorer's host still has it open. Renamed, it answers to nothing,
-        // and it is gone with the directory once the host is.
-        install::retire(&target)?;
+    if target.exists() {
+        // Explorer's host may still have it open. Moved, it answers to nothing.
+        install::take_away(&target)?;
     }
     Ok(())
 }
