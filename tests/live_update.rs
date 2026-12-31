@@ -251,6 +251,7 @@ impl Stand {
         command.arg("install");
         let output = finished(command);
         assert!(output.status.success(), "install failed: {}", said(&output));
+        self.resident_comes_up();
     }
 
     /// Install this build as it is, for a test where no update is meant to
@@ -261,6 +262,7 @@ impl Stand {
         command.arg("install");
         let output = finished(command);
         assert!(output.status.success(), "install failed: {}", said(&output));
+        self.resident_comes_up();
     }
 
     fn update(&self) -> Output {
@@ -280,6 +282,13 @@ impl Stand {
 
     fn resident_running(&self) -> bool {
         unsafe { FindWindowW(&HSTRING::from(format!("lacodda.nitid.resident{}", self.tag)), None) }.is_ok()
+    }
+
+    /// An install starts the resident and does not wait for it, and is over
+    /// before the resident has a window.
+    #[track_caller]
+    fn resident_comes_up(&self) {
+        until("install did not start the resident", || self.resident_running());
     }
 
     /// The installed pair, byte for byte.
@@ -346,6 +355,7 @@ fn said(output: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
 }
 
+#[track_caller]
 fn until(what: &str, mut holds: impl FnMut() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !holds() {
@@ -410,7 +420,6 @@ fn an_update_replaces_the_program_and_nothing_else() {
     stand.settings("updates = off\n");
     plant_what_is_not_ours(&stand.hive());
     stand.install_old();
-    assert!(stand.resident_running(), "install did not start the resident");
 
     let new = pair_with(b"");
     stand.feed.offer(VERSION, zip_of(&new));
@@ -479,7 +488,6 @@ fn a_picture_brings_back_a_resident_nobody_sent_away() {
     let stand = Stand::new("back");
     stand.settings("updates = off\n");
     stand.install_this_build();
-    until("install did not start the resident", || stand.resident_running());
     let word = stand.dir.path().join("lacodda").join("nitid").join(format!("resident{}", stand.tag));
     until("the resident left no word of itself", || word.exists());
     let status = || {
