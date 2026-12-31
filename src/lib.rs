@@ -76,6 +76,7 @@ mod resident;
 mod rotate;
 mod sandbox;
 mod scrub;
+mod settings_file;
 // The whole mechanism is Windows shell behaviour: the pipe, the election, and
 // the multi-select it answers. There is nothing here for another platform to
 // compile.
@@ -117,6 +118,24 @@ pub mod testing {
     pub use crate::metadata::read as read_metadata;
     pub use crate::rotate::save_orientation;
     pub use crate::sandbox::decode as decode_sandboxed;
+
+    /// Say that a test has nothing to look at on this machine, and why.
+    ///
+    /// A machine without a display or a graphics adapter is a reason; a viewer
+    /// that broke while starting looks the same from outside. Where both are
+    /// known to be there - Windows on the build server, which sets the variable
+    /// - there is nothing to skip for, and a test that asks to has failed.
+    pub fn skip(why: &str) {
+        let refused = std::env::var("NITID_TESTS_SKIP_NOTHING").is_ok_and(|value| value == "1");
+        assert!(!refused, "a test that has to run here was about to skip itself: {why}");
+        eprintln!("skipping: {why}");
+    }
+
+    /// Every line of the settings file and what it says at first, for the page
+    /// that lists them.
+    pub fn settings_lines() -> Vec<(String, Option<String>)> {
+        crate::config::lines()
+    }
 
     /// Write a loaded image out, the way the save box does.
     ///

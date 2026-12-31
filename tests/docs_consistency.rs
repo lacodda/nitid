@@ -181,3 +181,38 @@ fn the_explorer_page_lists_what_gets_a_thumbnail() {
     let drawn: BTreeSet<&str> = nitid::testing::thumbnail_extensions().into_iter().collect();
     assert_eq!(promised, drawn);
 }
+
+/// The page about the settings file lists every line it can have, with what it
+/// says at first, and no line besides: a person repairing the file by hand has
+/// nothing else to go by.
+#[test]
+fn the_settings_page_lists_every_line_and_its_default() {
+    let page = page("docs/src/content/docs/reference/settings-file.md");
+    // The other file has a section and a reader of its own.
+    let page = page.split("## The desktop's picture").next().expect("a page");
+
+    let mut listed: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for row in page.lines().filter(|line| line.starts_with("| `")) {
+        let cells: Vec<&str> = row.trim_matches('|').split(" | ").map(str::trim).collect();
+        let (keys, first) = (cells[0], cells[cells.len() - 1]);
+        let first = first.strip_prefix('`').and_then(|first| first.strip_suffix('`')).map(str::to_string);
+        let keys: Vec<&str> = keys.split('`').filter(|part| !part.is_empty()).collect();
+        match keys[..] {
+            [key] => {
+                listed.insert((key.to_string(), first));
+            }
+            // `folder_1` to `folder_9`
+            [from, " to ", to] => {
+                let (name, start) = from.rsplit_once('_').expect("a numbered key");
+                let (_, end) = to.rsplit_once('_').expect("a numbered key");
+                for digit in start.parse::<usize>().expect("a digit")..=end.parse().expect("a digit") {
+                    listed.insert((format!("{name}_{digit}"), first.clone()));
+                }
+            }
+            _ => panic!("a row with keys of a kind this test does not read: {row}"),
+        }
+    }
+
+    let lines: BTreeSet<(String, Option<String>)> = nitid::testing::settings_lines().into_iter().collect();
+    assert_eq!(listed, lines);
+}

@@ -232,20 +232,15 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        std::fs::write(&path, self.render()).with_context(|| format!("writing {}", path.display()))
+        // Against the file as it is now, not as it was read: these are written
+        // the moment they are changed, from here or from a command line.
+        crate::settings_file::update(&path, &Self::default().render(), &Self::load().render(), &self.render())
+            .with_context(|| format!("writing {}", path.display()))
     }
 
     fn parse(text: &str) -> Self {
         let mut settings = Self::default();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let (key, value) = (key.trim(), value.trim());
+        for (key, value) in text.trim_start_matches('\u{feff}').lines().filter_map(crate::settings_file::setting) {
             match key {
                 // A path holds spaces; it is taken as it stands.
                 "folder" if !value.is_empty() => settings.folder = Some(PathBuf::from(value)),
@@ -978,6 +973,11 @@ mod tests {
         };
         assert_eq!(Settings::parse(&settings.render()), settings);
         assert_eq!(Settings::parse(""), Settings::default());
+        // Not to be edited: what a line means here it means in every 1.x, as
+        // in the viewer's own file (ADR 0064).
+        let settled = "folder = D:\\Pictures\\Walls and more\nonly = *.jpg;*.png\nevery = 1h30m\nfit = fit\n";
+        assert_eq!(Settings::parse(settled), settings);
+        assert!(settings.render().ends_with(settled), "{}", settings.render());
         // A file edited into nonsense falls back key by key.
         let edited = Settings::parse("every = soon\nfit = stretch\nfolder = \n");
         assert_eq!(edited, Settings::default());

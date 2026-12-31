@@ -4,7 +4,9 @@ Date: 2026-09-05
 
 ## Status
 
-Accepted.
+Accepted. Amended by
+[ADR 0064](0064-the-settings-format-is-settled.md): only the lines a viewer
+changed are written.
 
 ## Context
 

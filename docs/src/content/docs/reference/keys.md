@@ -106,12 +106,9 @@ Ctrl+wheel always performs whichever gesture the bare wheel does not, so both
 are reachable whichever way round the setting is.
 
 Settings live in `%APPDATA%\lacodda\nitid\settings.conf`, one `key = value`
-per line, meant to be readable and repairable by hand. The Desktop section's
-are in `wallpaper.conf` beside it, because the command line changes them too
-and an open viewer writes `settings.conf` whole when it closes. A key the running
-version does not recognise is left alone rather than dropped, so a newer
-build's settings survive a run of an older one — see
-[ADR 0022](https://github.com/lacodda/nitid/blob/main/docs/adr/0022-settings-are-plain-lines-that-survive-both-directions.md).
+per line, meant to be readable and repairable by hand: every line is in
+[The settings file](/nitid/reference/settings-file/). The Desktop section's are
+in `wallpaper.conf` beside it, because the command line changes them too.
 
 ### Commands
 

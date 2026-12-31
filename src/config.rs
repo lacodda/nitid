@@ -14,7 +14,6 @@
 //! version does not know is carried through untouched rather than dropped:
 //! opening an older build must not silently empty a newer build's settings.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -655,11 +654,10 @@ pub struct Config {
     /// file is written whole when the viewer closes, and the desktop's
     /// settings can change meanwhile from the command line.
     pub wallpaper: crate::wallpaper::Settings,
-    /// Keys the file carried that this version does not know.
-    ///
-    /// Kept so that saving does not throw away a newer version's settings:
-    /// the file is one file, and both builds write all of it.
-    unknown: BTreeMap<String, String>,
+    /// These settings as they were when the file was read or last written, in
+    /// the file's own words: what they differ in by now is what this viewer
+    /// changed, and all it writes (see `settings_file`).
+    stored: String,
 }
 
 impl Config {
@@ -670,6 +668,7 @@ impl Config {
             .map(|text| Self::parse(&text))
             .unwrap_or_default();
         config.wallpaper = crate::wallpaper::Settings::load();
+        config.stored = config.render();
         config
     }
 
@@ -677,30 +676,24 @@ impl Config {
     ///
     /// Losing a window position is a small enough matter that it must never
     /// interrupt closing the viewer.
-    pub fn save(&self) {
+    pub fn save(&mut self) {
         let Some(path) = path() else {
             return;
         };
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(path, self.render());
+        let now = self.render();
+        if crate::settings_file::update(&path, &Self::default().render(), &self.stored, &now).is_ok() {
+            self.stored = now;
+        }
     }
 
     fn parse(text: &str) -> Self {
         let mut config = Self::default();
         let mut direction = None;
 
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let (key, value) = (key.trim(), value.trim());
-
+        for (key, value) in text.trim_start_matches('\u{feff}').lines().filter_map(crate::settings_file::setting) {
             match key {
                 "window_position" => config.placement.position = parse_pair(value),
                 "window_size" => {
@@ -794,11 +787,8 @@ impl Config {
                 }
 
                 // Not a key this version knows. It belongs to a build that
-                // wrote the file before or after this one; either way it is
-                // not this version's to discard.
-                _ => {
-                    config.unknown.insert(key.to_string(), value.to_string());
-                }
+                // wrote the file before or after this one, and stays in it.
+                _ => {}
             }
         }
 
@@ -874,10 +864,6 @@ impl Config {
             }
         }
 
-        for (key, value) in &self.unknown {
-            out.push_str(&format!("{key} = {value}\n"));
-        }
-
         out
     }
 }
@@ -894,6 +880,24 @@ fn parse_pair(value: &str) -> Option<(i32, i32)> {
 fn parse_fraction(value: &str) -> Option<f32> {
     let parsed = value.parse::<f32>().ok()?;
     (parsed.is_finite() && (0.0..=1.0).contains(&parsed)).then_some(parsed)
+}
+
+/// Every line the file can have, with what it says until it is changed; one
+/// that is not there until then says nothing. For the page that lists them.
+pub fn lines() -> Vec<(String, Option<String>)> {
+    let optional = ["window_position", "window_size", "editor"].into_iter().map(str::to_string);
+    let digits = |name: &'static str, count: usize| (1..=count).map(move |digit| format!("{name}_{digit}"));
+    let written = Config::default().render();
+    let written = written.lines().filter_map(crate::settings_file::setting);
+    written
+        .map(|(key, value)| (key.to_string(), Some(value.to_string())))
+        .chain(
+            optional
+                .chain(digits("folder", SORTING_FOLDERS))
+                .chain(digits("program", PROGRAMS))
+                .map(|key| (key, None)),
+        )
+        .collect()
 }
 
 /// `%APPDATA%\lacodda\nitid\settings.conf`.
@@ -998,10 +1002,15 @@ mod tests {
         assert_eq!(Config::parse(&rendered), config);
     }
 
-    #[test]
-    fn every_setting_survives_a_round_trip() {
-        let config = Config {
-            placement: Placement::default(),
+    /// Every setting there is, and none of them at its default: one that was
+    /// never written would pass otherwise.
+    fn everything_set() -> Config {
+        Config {
+            placement: Placement {
+                position: Some((-1200, 40)),
+                size: Some((1600, 900)),
+                maximised: true,
+            },
             updates: Updates::Off,
             gestures: Gestures {
                 wheel: Wheel::Step,
@@ -1071,9 +1080,66 @@ mod tests {
                 ],
                 editor: PathBuf::from("C:/Program Files/Paint Something/paint.exe"),
             },
-            unknown: BTreeMap::new(),
-        };
-        assert_eq!(Config::parse(&config.render()), config);
+            stored: String::new(),
+        }
+    }
+
+    /// The file a version before 1.0 leaves behind, with every line it can
+    /// have.
+    ///
+    /// **Not to be edited.** Each line goes on meaning what it means here for
+    /// as long as there is a 1.x (ADR 0064); a setting that comes later gets a
+    /// text of its own.
+    const SETTLED: &str = "\
+# nitid settings
+window_position = -1200, 40
+window_size = 1600, 900
+window_maximised = true
+wheel = step
+invert_wheel = true
+zoom_step = 1.35
+middle_toggles = false
+send_budget_kb = 250
+send_width = 1600
+backdrop = checker
+toolbar = always
+status_line = never
+minimap = always
+updates = off
+opening = actual
+hold_zoom = true
+wrap = false
+order = created
+direction = ascending
+split = horizontal
+hotkey = Ctrl+Shift+F9
+slideshow_interval = 45
+clip_high = 0.98
+clip_low = 0.02
+units = percent
+copies = channels
+magnifier = false
+folder_1 = C:\\keep
+folder_9 = D:\\reject
+editor = C:/Program Files/Paint Something/paint.exe
+program_1 = C:/Program Files/Some Editor/editor.exe
+program_9 = D:/tools/stamp.exe
+";
+
+    #[test]
+    fn the_settled_file_reads_and_writes_as_it_always_will() {
+        assert_eq!(Config::parse(SETTLED), everything_set());
+        assert_eq!(everything_set().render(), SETTLED);
+    }
+
+    /// The page that lists the lines is held to this list, and this list to
+    /// what is written.
+    #[test]
+    fn every_line_there_is_has_a_place_on_the_page() {
+        let listed: Vec<String> = lines().into_iter().map(|(key, _)| key).collect();
+        for (key, _) in everything_set().render().lines().filter_map(crate::settings_file::setting) {
+            assert!(listed.iter().any(|line| line == key), "{key} is written and not listed");
+        }
     }
 
     /// A program keeps the path it was given, spaces and all.
@@ -1269,19 +1335,6 @@ mod tests {
         assert!(Config::parse("middle_toggles = yes").gestures.middle_toggles);
         assert!(!Config::parse("wrap = false").behaviour.wrap);
         assert!(!Config::parse("middle_toggles = false").gestures.middle_toggles);
-    }
-
-    /// A file written by a later version keeps its settings through a run of
-    /// this one. Without this, opening an old build once would quietly empty
-    /// everything the new build had stored.
-    #[test]
-    fn a_key_this_version_does_not_know_survives_being_rewritten() {
-        let config = Config::parse("window_size = 800, 600\nfuture_setting = 1\n");
-        assert_eq!(config.placement.size, Some((800, 600)));
-
-        let rewritten = config.render();
-        assert!(rewritten.contains("future_setting = 1"), "the unknown key was dropped: {rewritten}");
-        assert_eq!(Config::parse(&rewritten), config);
     }
 
     /// The backdrop survives the file under its own name, including the
