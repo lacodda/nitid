@@ -60,10 +60,11 @@ thumbnail stands in until it arrives.
 - A picture can be drawn in one pane of a frame, not two: each tile has one
   placement buffer. A debug assertion says so; nothing in a comparison asks
   for more.
-- The pinned picture is still: an animation pinned shows its first frame, and
-  a vector image is not drawn again when the zoom changes. Both are
-  deliberate simplifications of a reference picture, not of the one being
-  walked.
+- The pinned picture is still: an animation pinned shows its first frame, a
+  deliberate simplification of a reference picture, not of the one being
+  walked. A vector image was not drawn again when the zoom changed either, for
+  the same reason, until v0.51: beside one that is, it looked like the worse
+  picture of the two.
 - The window is split along the axis that shows the pinned picture larger,
   decided by the pinned picture alone so the panes do not move while the
   other is walked through frames of other shapes.

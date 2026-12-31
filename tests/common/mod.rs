@@ -6,6 +6,9 @@
 // does not use is not dead in the others.
 #![allow(dead_code)]
 
+#[cfg(windows)]
+pub mod window;
+
 use std::path::Path;
 use std::process::Command;
 

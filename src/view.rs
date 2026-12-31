@@ -10,6 +10,11 @@
 const MIN_SCALE: f32 = 0.02;
 const MAX_SCALE: f32 = 64.0;
 
+/// How large, on its longer side, any picture may be made whatever its size: an
+/// icon drawn for sixteen pixels is looked at closely by its author, and a
+/// vector one stays sharp all the way here.
+const MAX_SIDE: f32 = 8192.0;
+
 /// One notch of the wheel multiplies the scale by this factor, which keeps
 /// zooming geometric: every notch covers the same visual distance whether the
 /// image is tiny or huge.
@@ -258,7 +263,7 @@ impl View {
         };
 
         let relative = self.scale / self.filling_scale();
-        other.scale = (relative * other.filling_scale()).clamp(MIN_SCALE, MAX_SCALE);
+        other.scale = (relative * other.filling_scale()).clamp(MIN_SCALE, other.deepest());
 
         let (width, height) = self.scaled_size();
         let centre = (0.5 - self.offset.0 / width, 0.5 - self.offset.1 / height);
@@ -266,6 +271,11 @@ impl View {
         other.offset = ((0.5 - centre.0) * other_width, (0.5 - centre.1) * other_height);
         other.clamp_offset();
         other
+    }
+
+    /// The largest scale this picture may be zoomed to.
+    fn deepest(&self) -> f32 {
+        MAX_SCALE.max(MAX_SIDE / self.image.0.max(self.image.1))
     }
 
     /// The scale at which the whole picture just fills the window, with no
@@ -397,13 +407,13 @@ impl View {
     /// every notch covers the same visual distance whether the image is tiny
     /// or huge, and only how far one notch goes is a matter of taste.
     pub fn zoom_at_step(&mut self, notches: f32, cursor: (f32, f32), step: f32) {
-        let target = (self.scale * step.powf(notches)).clamp(MIN_SCALE, MAX_SCALE);
+        let target = (self.scale * step.powf(notches)).clamp(MIN_SCALE, self.deepest());
         self.zoom_to_at(target, cursor);
     }
 
     /// Zoom to an absolute scale, keeping the point under `cursor` fixed.
     pub fn zoom_to_at(&mut self, scale: f32, cursor: (f32, f32)) {
-        let target = scale.clamp(MIN_SCALE, MAX_SCALE);
+        let target = scale.clamp(MIN_SCALE, self.deepest());
         if (target - self.scale).abs() < f32::EPSILON {
             return;
         }
@@ -757,6 +767,14 @@ mod tests {
             "two notches came out at {} rather than {expected} (one notch reached {once})",
             twice.scale()
         );
+    }
+
+    /// Sixty-four times a sixteen-pixel icon is still smaller than the window.
+    #[test]
+    fn a_small_picture_is_zoomed_until_it_is_large() {
+        let mut view = view((16, 8), (1000, 1000));
+        view.zoom_at(500.0, (500.0, 500.0));
+        assert!(about(view.scaled_size().0, MAX_SIDE), "it stopped at {:?}", view.scaled_size());
     }
 
     #[test]

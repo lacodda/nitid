@@ -360,6 +360,8 @@ struct Pinned {
     turn: Orientation,
     /// Its size, as it is shown: after both of those.
     size: (u32, u32),
+    /// The size a vector picture was last drawn at, as `Shown` has it.
+    rasterised_at: (u32, u32),
     format: Option<Format>,
     file_size: Option<u64>,
     metadata: crate::metadata::Metadata,
@@ -1159,51 +1161,63 @@ impl App {
     /// every frame. It happens when the size on screen has moved far enough
     /// from what was drawn that the difference is visible.
     fn rerasterise_if_needed(&mut self) {
-        let Some(shown) = self.shown.as_mut() else {
+        let Some(shown) = self.shown.as_ref() else {
             return;
         };
-        let Some(vector) = shown.vector.clone() else {
-            return;
-        };
-
-        // Drawn for the larger of the two screens when the picture is on
-        // another display too: a television several times the laptop's size
-        // would otherwise show an icon drawn for the laptop, enlarged.
-        let mut wanted = shown.view.scaled_size();
-        if let (Some(presentation), Some(second)) = (
-            self.presentation.as_ref(),
-            self.renderer.as_ref().and_then(|renderer| renderer.size(Screen::Second)),
-        ) {
-            let there = shown.view.on_screen(second, presentation.window.scale_factor() as f32).scaled_size();
-            if there.0 > wanted.0 {
-                wanted = there;
-            }
-        }
-        let (wanted_width, wanted_height) = (wanted.0.round().max(1.0) as u32, wanted.1.round().max(1.0) as u32);
-        if !worth_redrawing(shown.rasterised_at.0, wanted_width) {
-            return;
-        }
-
-        let Ok(raster) = vector.rasterise(wanted_width, wanted_height) else {
-            // A rasterisation that fails leaves the previous one on screen,
-            // which is a blurrier picture rather than no picture.
-            return;
-        };
+        let current = shown
+            .vector
+            .as_ref()
+            .and_then(|vector| self.redrawn(vector, &shown.view, shown.orientation.then(shown.turn), shown.rasterised_at));
+        // The pinned one follows the framing of the one being steered, and is
+        // seen at a size of its own.
+        let pinned = self.comparing.as_ref().map(|comparison| &comparison.pinned).and_then(|pinned| {
+            let Some(Pixels::File(loaded)) = &pinned.pixels else { return None };
+            let view = shown.view.matched(pinned.size);
+            self.redrawn(loaded.vector.as_ref()?, &view, pinned.orientation(), pinned.rasterised_at)
+        });
 
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
         // A vector image carries no profile, so it is passed through the way
         // every untagged image is.
-        renderer.set_image(&raster, None);
+        //
+        // The framing knows nothing of any of this. It is in the document's own
+        // pixels - 100% is the size the document declares, whatever it was last
+        // drawn at - and a texture covers the picture however many of its own it
+        // has.
+        if let (Some(raster), Some(shown)) = (current, self.shown.as_mut()) {
+            renderer.set_image(&raster, None);
+            shown.rasterised_at = (raster.width, raster.height);
+            startup::milestone(&format!("vector redrawn at {}x{}", raster.width, raster.height));
+        }
+        if let (Some(raster), Some(comparison)) = (pinned, self.comparing.as_mut()) {
+            renderer.set_pinned(&raster, None);
+            comparison.pinned.rasterised_at = (raster.width, raster.height);
+            startup::milestone(&format!("pinned vector redrawn at {}x{}", raster.width, raster.height));
+        }
+    }
 
-        // The framing is kept: the picture is the same size on screen, drawn
-        // from more pixels. Rebasing tells the view that the source resolution
-        // changed underneath it.
-        let (raster_width, raster_height) = (raster.width, raster.height);
-        shown.view.rebase((raster_width, raster_height));
-        shown.rasterised_at = (raster_width, raster_height);
-        startup::milestone(&format!("vector redrawn at {raster_width}x{raster_height}"));
+    /// A vector picture drawn for the size `view` shows it at, if it was last
+    /// drawn for a size too far from that.
+    fn redrawn(&self, vector: &VectorImage, view: &View, orientation: Orientation, drawn: (u32, u32)) -> Option<crate::image_source::DecodedImage> {
+        // Drawn for the larger of the two screens when the picture is on
+        // another display too: a television several times the laptop's size
+        // would otherwise show an icon drawn for the laptop, enlarged.
+        let mut wanted = view.scaled_size();
+        if let (Some(presentation), Some(second)) = (
+            self.presentation.as_ref(),
+            self.renderer.as_ref().and_then(|renderer| renderer.size(Screen::Second)),
+        ) {
+            let there = view.on_screen(second, presentation.window.scale_factor() as f32).scaled_size();
+            if there.0 > wanted.0 {
+                wanted = there;
+            }
+        }
+        let (width, height) = raster_for(wanted, orientation, drawn)?;
+        // A rasterisation that fails leaves the previous one on screen, which
+        // is a blurrier picture rather than no picture.
+        vector.rasterise(width, height).ok()
     }
 
     /// Start comparing, change how the comparison is shown, or stop — the
@@ -1302,6 +1316,7 @@ impl App {
             file_orientation: shown.orientation,
             turn: shown.turn,
             size: shown.size,
+            rasterised_at: shown.rasterised_at,
             format: shown.format,
             file_size: shown.file_size,
             metadata: shown.metadata.clone(),
@@ -1339,6 +1354,7 @@ impl App {
         // what the file says are the full picture's from here on.
         pinned.file_orientation = loaded.orientation;
         pinned.size = size_after_turn(loaded.display_size(), Orientation::Normal, pinned.turn).unwrap_or(loaded.display_size());
+        pinned.rasterised_at = (loaded.image.width, loaded.image.height);
         pinned.format = Some(loaded.format);
         pinned.metadata = loaded.metadata.clone();
         pinned.mark = loaded.mark;
@@ -1347,7 +1363,7 @@ impl App {
         }
         pinned.pixels = Some(Pixels::File(loaded));
         self.fit_to_area();
-        self.request_redraw();
+        self.refresh();
     }
 
     /// Put the pinned picture away and give the window back to one.
@@ -6582,6 +6598,17 @@ enum Reframe {
     Toggle,
 }
 
+/// The raster a vector image shown `on_screen` pixels large wants, if the one
+/// it was last drawn into, `drawn`, is too far from that.
+fn raster_for(on_screen: (f32, f32), orientation: Orientation, drawn: (u32, u32)) -> Option<(u32, u32)> {
+    // The document is drawn upright and turned on the way to the screen.
+    let upright = if orientation.swaps_axes() { (on_screen.1, on_screen.0) } else { on_screen };
+    // Compared after the cap: a picture zoomed past it is as sharp as it will
+    // get, and is not drawn over again at every notch.
+    let wanted = crate::vector::raster_size(upright);
+    worth_redrawing(drawn.0, wanted.0).then_some(wanted)
+}
+
 /// Whether a vector image shown at `wanted` pixels wide is far enough from the
 /// `drawn` rasterisation to be worth drawing again.
 ///
@@ -6924,7 +6951,7 @@ impl ApplicationHandler<Event> for App {
                     overlay.resize(renderer.size(Screen::Main).unwrap_or((1, 1)));
                 }
                 self.follow_display(false);
-                self.request_redraw();
+                self.refresh();
             }
 
             // Turning HDR on in Windows re-sets the display mode, and dragging
@@ -8227,6 +8254,18 @@ mod tests {
     fn a_degenerate_size_is_handled_rather_than_dividing_by_zero() {
         assert!(worth_redrawing(0, 100));
         assert!(!worth_redrawing(1, 1));
+    }
+
+    /// A vector picture turned on its side is drawn upright, for the size it
+    /// takes on its side, and one past the raster's cap is drawn once.
+    #[test]
+    fn a_vector_is_drawn_for_the_way_it_is_turned_and_once_past_the_cap() {
+        assert_eq!(raster_for((400.0, 200.0), Orientation::Normal, (100, 50)), Some((400, 200)));
+        assert_eq!(raster_for((200.0, 400.0), Orientation::Rotate90, (100, 50)), Some((400, 200)));
+        assert_eq!(raster_for((200.0, 400.0), Orientation::Rotate90, (400, 200)), None);
+
+        let capped = raster_for((40_000.0, 20_000.0), Orientation::Normal, (400, 200)).expect("it is worth drawing larger");
+        assert_eq!(raster_for((80_000.0, 40_000.0), Orientation::Normal, capped), None);
     }
 
     /// A standard-range surface is never polled.
