@@ -14,7 +14,7 @@ use wgpu::util::DeviceExt;
 use moxcms::ColorProfile;
 
 use crate::color::{self, CURVE_SAMPLES, Source};
-use crate::hdr::{self, Output};
+use crate::hdr::{self, Output, Range};
 use crate::image_source::{DecodedImage, Depth, Orientation};
 use crate::tiles::{self, Grid, Span, Tile};
 
@@ -135,7 +135,7 @@ const SCENE: [u8; 3] = [0x0B, 0x0E, 0x11];
 fn scene_on(output: Output) -> wgpu::Color {
     let [r, g, b] = SCENE.map(|byte| {
         let encoded = f64::from(byte) / 255.0;
-        if output.encodes_srgb() || output.is_hdr() {
+        if output.encodes_srgb() || output.is_extended() {
             light_of(encoded)
         } else {
             encoded
@@ -356,8 +356,8 @@ impl ColourUniform {
             // An sRGB surface format encodes for us on write. Anything else
             // expects the shader to have done it — except an extended-range
             // linear surface, which wants the light itself.
-            encode_srgb: u32::from(!output.encodes_srgb() && !output.is_hdr()),
-            extended_range: u32::from(output.is_hdr()),
+            encode_srgb: u32::from(!output.encodes_srgb() && !output.is_extended()),
+            extended_range: u32::from(output.is_extended()),
             backdrop: backdrop.code(),
             zebra: u32::from(zebra),
             sampled_is_linear: u32::from(sampled_is_linear),
@@ -477,6 +477,8 @@ pub enum Screen {
 /// configuration asks the shader to write.
 struct Swapchain {
     surface: wgpu::Surface<'static>,
+    /// The window drawn into, to ask which display it is on.
+    window: Arc<winit::window::Window>,
     config: wgpu::SurfaceConfiguration,
     /// The format and colour space the swapchain is configured with. Two
     /// screens can disagree — a television in HDR beside a laptop that is not
@@ -492,6 +494,7 @@ impl Swapchain {
     /// Configure `surface` for the display it is on, as that display is now.
     fn new(
         surface: wgpu::Surface<'static>,
+        window: Arc<winit::window::Window>,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
         size: (u32, u32),
@@ -499,12 +502,13 @@ impl Swapchain {
     ) -> (Self, Option<f32>) {
         let capabilities = surface.get_capabilities(adapter);
         let headroom = surface.display_hdr_info(adapter).tone_map_headroom();
-        let output = hdr::choose(&capabilities, headroom);
+        let output = hdr::choose(&capabilities, headroom, || is_managed(&window));
         let config = configure(&capabilities, output, size);
         surface.configure(device, &config);
         (
             Self {
                 surface,
+                window,
                 config,
                 output,
                 display,
@@ -515,7 +519,7 @@ impl Swapchain {
 
     /// The primaries this screen's light is converted into, as it is now.
     fn primaries(&self) -> Arc<ColorProfile> {
-        color::primaries_for(&self.display, self.output.is_hdr())
+        color::primaries_for(&self.display, self.output.range)
     }
 
     fn size(&self) -> (u32, u32) {
@@ -536,7 +540,7 @@ impl Swapchain {
     fn follow(&mut self, adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<Option<f32>> {
         let capabilities = self.surface.get_capabilities(adapter);
         let headroom = self.surface.display_hdr_info(adapter).tone_map_headroom();
-        let output = hdr::choose(&capabilities, headroom);
+        let output = hdr::choose(&capabilities, headroom, || is_managed(&self.window));
         if output == self.output {
             return None;
         }
@@ -545,6 +549,11 @@ impl Swapchain {
         self.surface.configure(device, &self.config);
         Some(headroom)
     }
+}
+
+/// Whether Windows manages the colour of the display `window` is on.
+fn is_managed(window: &winit::window::Window) -> bool {
+    hdr::colour_is_managed(window.current_monitor().and_then(|monitor| monitor.name()).as_deref())
 }
 
 /// Device, swapchains, and the pictures being shown.
@@ -691,7 +700,7 @@ impl Renderer {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::PRIMARY };
         let instance = wgpu::Instance::new(descriptor);
-        let surface = instance.create_surface(window).context("creating a drawing surface for the window")?;
+        let surface = instance.create_surface(window.clone()).context("creating a drawing surface for the window")?;
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::default(),
@@ -723,7 +732,7 @@ impl Renderer {
 
         crate::startup::milestone("device created");
 
-        let (main, headroom) = Swapchain::new(surface, &adapter, &device, size, display);
+        let (main, headroom) = Swapchain::new(surface, window, &adapter, &device, size, display);
         report(main.output, headroom);
 
         let mut pictures = Pictures::new(device, queue, wide_textures, main.output, main.primaries());
@@ -856,14 +865,22 @@ impl Renderer {
         swapchain.resize(&self.pictures.device, size);
     }
 
-    /// Whether a screen's surface is currently configured for high dynamic
-    /// range. False for a second screen that is not up.
+    /// What becomes of a screen's light after it is written: whether it goes
+    /// to the panel as it is, and whether there is any above white. The
+    /// standard one for a second screen that is not up.
+    pub fn range(&self, screen: Screen) -> Range {
+        self.swapchain(screen).map(|swapchain| swapchain.output.range).unwrap_or_default()
+    }
+
+    /// Whether a screen's surface takes extended-range light: a display in
+    /// HDR, or one whose colour Windows manages. False for a second screen
+    /// that is not up.
     ///
     /// The viewer polls the display only in this state: it is the one that can
     /// go stale without being announced, because turning HDR off in Windows
     /// sends no event to anybody.
-    pub fn is_hdr(&self, screen: Screen) -> bool {
-        self.swapchain(screen).is_some_and(|swapchain| swapchain.output.is_hdr())
+    pub fn is_extended(&self, screen: Screen) -> bool {
+        self.swapchain(screen).is_some_and(|swapchain| swapchain.output.is_extended())
     }
 
     /// Ask a screen's display what it is doing now, and follow it.
@@ -904,7 +921,7 @@ impl Renderer {
     pub fn open_second(&mut self, window: Arc<winit::window::Window>, size: (u32, u32), display: Arc<ColorProfile>) -> Result<()> {
         let surface = self
             .instance
-            .create_surface(window)
+            .create_surface(window.clone())
             .context("creating a drawing surface on the other display")?;
         // A laptop with two graphics adapters can wire its external port to
         // the one this device is not on. DXGI copies across on Windows, so
@@ -914,7 +931,7 @@ impl Renderer {
             self.adapter.is_surface_supported(&surface),
             "the graphics adapter cannot draw to the other display"
         );
-        let (second, _) = Swapchain::new(surface, &self.adapter, &self.pictures.device, size, display);
+        let (second, _) = Swapchain::new(surface, window, &self.adapter, &self.pictures.device, size, display);
         self.pictures.pipeline_for(second.output.format);
         self.second = Some(second);
         Ok(())
@@ -1189,7 +1206,7 @@ impl Pictures {
     /// profile; with two screens that differ, the uniform is rewritten every
     /// time the screen being drawn changes, and not at all while it does not.
     fn encode_for(&mut self, output: Output, display: &Arc<ColorProfile>) {
-        let primaries = color::primaries_for(display, output.is_hdr());
+        let primaries = color::primaries_for(display, output.range);
         if self.encoded_for == output && Arc::ptr_eq(&self.converted_into, &primaries) {
             return;
         }
@@ -1652,7 +1669,12 @@ fn narrow_to_eight(pixels: &[u8]) -> Vec<u8> {
 /// A screenshot of an HDR window is a standard-range image, so the one thing a
 /// person cannot check by looking is whether high dynamic range is actually on.
 fn report(output: Output, headroom: Option<f32>) {
-    crate::startup::surface(&format!("{:?}", output.format), &format!("{:?}", output.color_space), headroom);
+    crate::startup::surface(
+        &format!("{:?}", output.format),
+        &format!("{:?}", output.color_space),
+        headroom,
+        output.range == Range::Managed,
+    );
 }
 
 /// Build the swapchain configuration for a chosen output.
@@ -2052,6 +2074,7 @@ mod tests {
         Output {
             format: wgpu::TextureFormat::Bgra8UnormSrgb,
             color_space: wgpu::SurfaceColorSpace::Auto,
+            range: Range::Standard,
         }
     }
 
@@ -2060,6 +2083,16 @@ mod tests {
         Output {
             format: wgpu::TextureFormat::Rgba16Float,
             color_space: wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+            range: Range::High,
+        }
+    }
+
+    /// The surface a standard-range display gets when Windows manages its
+    /// colour: the same light, with nothing above white.
+    fn managed_surface() -> Output {
+        Output {
+            range: Range::Managed,
+            ..hdr_surface()
         }
     }
 
@@ -2069,6 +2102,7 @@ mod tests {
         Output {
             format: wgpu::TextureFormat::Bgra8Unorm,
             color_space: wgpu::SurfaceColorSpace::Srgb,
+            range: Range::Standard,
         }
     }
 
@@ -2795,6 +2829,34 @@ mod tests {
         // configuring at all.
         let sdr = draw_offscreen(srgb_surface(), &transform, [255, 255, 255, 255]).expect("the adapter answered already");
         assert!(sdr[0] <= 1.01, "a standard-range surface should clip at white: {sdr:?}");
+    }
+
+    /// A colour outside sRGB is written on an extended surface as light below
+    /// zero in one of BT.709's primaries, and that is all that tells it from
+    /// the sRGB colour beside it.
+    ///
+    /// Up to v0.50 the shader held that floor at zero, so on a display in HDR
+    /// — a wide one, nearly always — every Display P3 photograph was shown
+    /// with its deepest reds and greens cut back to sRGB's.
+    #[test]
+    fn an_extended_range_surface_carries_colours_wider_than_srgb() {
+        let transform = wide_gamut_transform();
+        for (pixel, expected) in [([255, 0, 0, 255], [1.2249, -0.0421, -0.0196]), ([0, 255, 0, 255], [-0.2249, 1.0421, -0.0786])] {
+            for surface in [hdr_surface(), managed_surface()] {
+                let Some(shown) = draw_offscreen(surface, &transform, pixel) else {
+                    eprintln!("skipping: no graphics adapter here");
+                    return;
+                };
+                assert!(
+                    shown.iter().zip(expected).all(|(light, wanted): (&f32, f32)| (light - wanted).abs() < 0.005),
+                    "{pixel:?} in Display P3 came out as {shown:?} on {surface:?}, not {expected:?}"
+                );
+            }
+
+            // Eight bits have no way to say it, so there it is cut back.
+            let sdr = draw_offscreen(srgb_surface(), &transform, pixel).expect("the adapter answered already");
+            assert!(sdr[..3].iter().all(|light| (0.0..=1.0).contains(light)), "{sdr:?}");
+        }
     }
 
     /// A sixteen-bit texture must show the same light as the eight-bit one.
@@ -3867,9 +3929,10 @@ mod tests {
 
     /// An HDR screen is scRGB, whatever panel it is: a picture is converted
     /// into BT.709 primaries there, and the compositor takes it from there.
-    /// The same display out of HDR is converted into its own profile.
+    /// So it is on a screen whose colour Windows manages. The same display
+    /// out of both is converted into its own profile.
     #[test]
-    fn an_hdr_screen_is_converted_into_scrgb_whatever_the_panel() {
+    fn a_screen_windows_carries_is_converted_into_scrgb_whatever_the_panel() {
         let Some(mut pictures) = headless(srgb_surface()) else {
             eprintln!("skipping: no device here");
             return;
@@ -3881,6 +3944,9 @@ mod tests {
         let in_hdr = draw_screen_on(&mut pictures, hdr_surface(), &panel, 4).expect("a frame in HDR");
         // `Rgba16Float`: red first.
         assert_shows([in_hdr[0][0], in_hdr[0][1], in_hdr[0][2]], p3_light_in_srgb(), "the HDR screen");
+
+        let managed = draw_screen_on(&mut pictures, managed_surface(), &panel, 4).expect("a frame under ACM");
+        assert_shows([managed[0][0], managed[0][1], managed[0][2]], p3_light_in_srgb(), "the managed screen");
 
         let out_of_hdr = draw_screen_on(&mut pictures, srgb_surface(), &panel, 4).expect("a frame out of HDR");
         assert_shows([out_of_hdr[0][2], out_of_hdr[0][1], out_of_hdr[0][0]], p3_light(), "the same panel out of HDR");

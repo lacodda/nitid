@@ -92,7 +92,7 @@ identity is written as the identity.
   `NITID_SECOND_SCREEN_HERE` a profile of its own, so a machine with one
   display can see the two screens converted differently; `tests/live_displays`
   runs it.
-- Windows' automatic colour management for standard-range displays (ACM) is not
-  detected: where it is on, the compositor may convert again after nitid.
-  Whether `GetICMProfile` answers sRGB there, as it does for programs that do
-  not manage colour, has not been measured.
+- Windows' automatic colour management for standard-range displays (ACM) was
+  not detected here: where it was on, the compositor converted again after
+  nitid. [ADR 0061](0061-windows-manages-the-colour-of-some-displays.md) closes
+  this.

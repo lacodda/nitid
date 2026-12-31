@@ -18,7 +18,9 @@ monitor and the picture is converted for that monitor's profile; put it on a
 second display with `D` and each screen is converted for its own — see
 [A slideshow, and another display](/nitid/guides/showing-pictures/). A screen
 in HDR is the exception: it is converted into scRGB, and Windows carries that
-onto the panel.
+onto the panel. So is a display whose colour Windows manages itself, the
+**Automatically manage color for apps** switch of Windows 11: converting for the
+panel there would be converting twice.
 
 - A wide-gamut file (Display P3, Adobe RGB) is brought into what the display
   can actually show, rather than clipped.

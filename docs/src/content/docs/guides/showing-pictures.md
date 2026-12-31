@@ -88,5 +88,6 @@ at the laptop.
 The main window does the same on its own: drag it to another monitor and the
 picture is converted for that monitor's profile from the next frame. A profile
 changed in Windows while nitid is open is picked up when you come back to the
-window. A screen in HDR is converted into scRGB rather than into its panel's
-profile, because there Windows itself carries the picture onto the panel.
+window. A screen in HDR, or one whose colour Windows manages, is converted into
+scRGB rather than into its panel's profile, because there Windows itself carries
+the picture onto the panel.

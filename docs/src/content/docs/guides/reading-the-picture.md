@@ -65,8 +65,8 @@ still there as a setting, for anyone who wants the panel small.
 what the file says its numbers mean, what the display says it can show, and
 what is being done between them — including anything the viewer could not
 honour. The display is the one the window is on now, by the name of the
-profile Windows assigned to it; on a screen in HDR it is scRGB, which Windows
-carries onto the panel itself. A HEIC that states its colour as code points rather than a profile is
+profile Windows assigned to it; on a screen in HDR, or one whose colour Windows
+manages, it is scRGB, which Windows carries onto the panel itself. A HEIC that states its colour as code points rather than a profile is
 named by them — `12/13/6: Display P3 primaries, sRGB curve` — not called silent.
 Code points that name no colour space are shown as sRGB, and the passport says
 so, and so does the save box, because a colour that is quietly wrong is the one

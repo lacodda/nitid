@@ -29,6 +29,7 @@ use crate::folder::Folder;
 use crate::format::Format;
 use crate::gpu::Renderer;
 use crate::gpu::{Overlay, Painted, Pane, Screen, Slot};
+use crate::hdr::Range;
 use crate::histogram::Histogram;
 use crate::image_source::{self, Depth, Fidelity, LoadedImage, Orientation};
 use crate::interface::{Action, Interface, RecentAction, Request as MenuRequest, Status};
@@ -2114,7 +2115,7 @@ impl App {
             self.report(error);
             return;
         }
-        let hdr = renderer.is_hdr(Screen::Second);
+        let hdr = renderer.range(Screen::Second) == Range::High;
         let primaries = renderer.primaries(Screen::Second).unwrap_or_else(color::assumed_srgb);
         startup::milestone(&format!(
             "other display opened{}, converting into {}",
@@ -3844,7 +3845,7 @@ impl App {
         let markdown = passport.markdown(&crate::color::About {
             name: &status.name,
             picture,
-            hdr: status.hdr,
+            range: self.range(),
         });
         self.interface.context().copy_text(markdown);
         self.interface.toast("colour passport copied as Markdown", Instant::now());
@@ -5104,7 +5105,7 @@ impl App {
     }
 
     /// What the main screen's light is converted into: its display's profile,
-    /// or scRGB while it is in HDR. The renderer's answer, so what is worked
+    /// or scRGB while Windows carries it onto the panel. The renderer's answer, so what is worked
     /// out here — the minimap, the eyedropper, the passport, the start
     /// screen's tiles — is in the colours the screen shows.
     fn primaries(&self) -> Arc<ColorProfile> {
@@ -5112,6 +5113,12 @@ impl App {
             .as_ref()
             .and_then(|renderer| renderer.primaries(Screen::Main))
             .unwrap_or_else(color::assumed_srgb)
+    }
+
+    /// What becomes of the main screen's light: standard range, high, or
+    /// standard with Windows managing the colour.
+    fn range(&self) -> Range {
+        self.renderer.as_ref().map(|renderer| renderer.range(Screen::Main)).unwrap_or_default()
     }
 
     /// The main screen is converted into other primaries than a moment ago:
@@ -5166,7 +5173,7 @@ impl App {
     /// the query costs. On a standard-range surface, which is where an SDR
     /// display leaves it, nothing here runs and the loop sleeps as before.
     fn watch_the_display(&mut self) {
-        let watching = self.renderer.as_ref().is_some_and(|renderer| renderer.is_hdr(Screen::Main));
+        let watching = self.renderer.as_ref().is_some_and(|renderer| renderer.is_extended(Screen::Main));
         let now = Instant::now();
         if !display_check_due(watching, self.display_checked_at, now) {
             return;
@@ -5181,7 +5188,7 @@ impl App {
     /// The same watch, for the other display: it can be switched out of HDR
     /// as silently as this one.
     fn watch_the_other_display(&mut self) {
-        let watching = self.renderer.as_ref().is_some_and(|renderer| renderer.is_hdr(Screen::Second));
+        let watching = self.renderer.as_ref().is_some_and(|renderer| renderer.is_extended(Screen::Second));
         let now = Instant::now();
         let Some(presentation) = self.presentation.as_mut() else {
             return;
@@ -5200,10 +5207,10 @@ impl App {
     /// `Wait` — indefinitely — unless the display is being watched, in which
     /// case the next check bounds it.
     fn idle_until(&self) -> ControlFlow {
-        let watching = self.renderer.as_ref().is_some_and(|renderer| renderer.is_hdr(Screen::Main));
+        let watching = self.renderer.as_ref().is_some_and(|renderer| renderer.is_extended(Screen::Main));
         let display = display_watch_deadline(watching, self.display_checked_at, Instant::now());
         let other = self.presentation.as_ref().and_then(|presentation| {
-            let watching = self.renderer.as_ref().is_some_and(|renderer| renderer.is_hdr(Screen::Second));
+            let watching = self.renderer.as_ref().is_some_and(|renderer| renderer.is_extended(Screen::Second));
             display_watch_deadline(watching, presentation.checked_at, Instant::now())
         });
         // A fading toast has to be drawn to be seen, so it is the one thing
@@ -5262,7 +5269,7 @@ impl App {
                 let (frame, count) = player.position();
                 (frame, count, player.paused())
             }),
-            hdr: self.renderer.as_ref().is_some_and(|renderer| renderer.is_hdr(Screen::Main)),
+            hdr: self.range() == Range::High,
             locked: self.zoom_locked,
             backdrop: self.renderer.as_ref().and_then(|renderer| renderer.backdrop().name()),
             metadata: self.shown.as_ref().map(|shown| shown.metadata.clone()).unwrap_or_default(),

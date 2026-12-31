@@ -122,13 +122,17 @@ pub const SURFACE_PREFIX: &str = "nitid: surface ";
 /// of it that cannot be confirmed by looking at a screenshot — a screenshot is
 /// standard range whatever the surface was. Stating the configuration turns
 /// "is HDR on?" into something a person or a test can read rather than judge.
-pub fn surface(format: &str, color_space: &str, headroom: Option<f32>) {
+///
+/// `managed` is a standard-range display whose colour Windows manages: the
+/// same surface as an HDR one, for another reason.
+pub fn surface(format: &str, color_space: &str, headroom: Option<f32>, managed: bool) {
     if !reporting() {
         return;
     }
+    let managed = if managed { ", colour managed by Windows" } else { "" };
     match headroom {
-        Some(headroom) => eprintln!("{SURFACE_PREFIX}{format} {color_space}, display headroom {headroom:.2}x"),
-        None => eprintln!("{SURFACE_PREFIX}{format} {color_space}, display headroom unknown"),
+        Some(headroom) => eprintln!("{SURFACE_PREFIX}{format} {color_space}, display headroom {headroom:.2}x{managed}"),
+        None => eprintln!("{SURFACE_PREFIX}{format} {color_space}, display headroom unknown{managed}"),
     }
 }
 

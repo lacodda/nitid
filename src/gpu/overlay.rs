@@ -30,8 +30,8 @@ impl SurfaceUniform {
             // The same rule the image uses: an `*Srgb` surface encodes on
             // write, an extended-range one wants light, anything else expects
             // the shader to have encoded.
-            encode_srgb: u32::from(!output.encodes_srgb() && !output.is_hdr()),
-            extended_range: u32::from(output.is_hdr()),
+            encode_srgb: u32::from(!output.encodes_srgb() && !output.is_extended()),
+            extended_range: u32::from(output.is_extended()),
             _padding: [0; 2],
         }
     }
@@ -345,6 +345,7 @@ fn build_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hdr::Range;
 
     /// Draw a status bar through the real path and read the result back.
     ///
@@ -514,6 +515,7 @@ mod tests {
         Output {
             format: wgpu::TextureFormat::Bgra8UnormSrgb,
             color_space: wgpu::SurfaceColorSpace::Auto,
+            range: Range::Standard,
         }
     }
 
@@ -571,14 +573,17 @@ mod tests {
         let srgb = Output {
             format: wgpu::TextureFormat::Bgra8UnormSrgb,
             color_space: wgpu::SurfaceColorSpace::Auto,
+            range: Range::Standard,
         };
         let plain = Output {
             format: wgpu::TextureFormat::Bgra8Unorm,
             color_space: wgpu::SurfaceColorSpace::Srgb,
+            range: Range::Standard,
         };
         let hdr = Output {
             format: wgpu::TextureFormat::Rgba16Float,
             color_space: wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+            range: Range::High,
         };
 
         // An sRGB surface encodes on write, so the shader must not.

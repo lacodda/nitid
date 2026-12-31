@@ -17,6 +17,7 @@ use std::time::SystemTime;
 use moxcms::{ColorProfile, ProfileText, ToneReprCurve};
 
 use crate::format::Format;
+use crate::hdr::Range;
 
 /// How many entries the tone curves are sampled into.
 ///
@@ -135,7 +136,14 @@ impl Passport {
         if let Some(picture) = &about.picture {
             row("The picture", picture);
         }
-        row("The screen", if about.hdr { "high dynamic range (scRGB)" } else { "standard dynamic range" });
+        row(
+            "The screen",
+            match about.range {
+                Range::High => "high dynamic range (scRGB)",
+                Range::Managed => "standard dynamic range, colour managed by Windows",
+                Range::Standard => "standard dynamic range",
+            },
+        );
         if let Some(caveat) = &self.caveat {
             row("Caveat", caveat);
         }
@@ -174,8 +182,8 @@ pub struct About<'a> {
     pub name: &'a str,
     /// The format, depth and size, as the status line says them.
     pub picture: Option<String>,
-    /// Whether the window is on a high-dynamic-range surface.
-    pub hdr: bool,
+    /// What the display the window is on makes of the light it is given.
+    pub range: Range,
 }
 
 /// `text` as inline code, with a fence it cannot close early.
@@ -640,6 +648,10 @@ static ASSUMED_SRGB: LazyLock<Arc<ColorProfile>> = LazyLock::new(|| Arc::new(srg
 /// primaries, which the compositor itself carries onto the panel.
 static SCRGB: LazyLock<Arc<ColorProfile>> = LazyLock::new(|| Arc::new(srgb_named("scRGB (HDR)")));
 
+/// The same light on a standard-range display whose colour Windows manages:
+/// the compositor carries it onto the panel there too.
+static MANAGED: LazyLock<Arc<ColorProfile>> = LazyLock::new(|| Arc::new(srgb_named("scRGB (managed by Windows)")));
+
 /// The display colour used when nothing is known about the display.
 pub fn assumed_srgb() -> Arc<ColorProfile> {
     Arc::clone(&ASSUMED_SRGB)
@@ -652,9 +664,15 @@ pub fn assumed_srgb() -> Arc<ColorProfile> {
 /// assigned to that display. On an HDR surface they are scRGB, whose
 /// primaries are BT.709 by definition, and the compositor moves them onto the
 /// panel itself — converting into the panel's profile there as well would
-/// convert twice. See ADR 0013 for the surface, ADR 0051 for this.
-pub fn primaries_for(display: &Arc<ColorProfile>, hdr: bool) -> Arc<ColorProfile> {
-    if hdr { Arc::clone(&SCRGB) } else { Arc::clone(display) }
+/// convert twice. So it would on a standard-range display whose colour
+/// Windows manages, whatever profile `GetICMProfile` names for it. See ADR
+/// 0013 for the surface, ADR 0051 for this, ADR 0061 for the managed one.
+pub fn primaries_for(display: &Arc<ColorProfile>, range: Range) -> Arc<ColorProfile> {
+    match range {
+        Range::Standard => Arc::clone(display),
+        Range::Managed => Arc::clone(&MANAGED),
+        Range::High => Arc::clone(&SCRGB),
+    }
 }
 
 /// The display profiles the viewer has met, each file parsed once.
@@ -1057,7 +1075,7 @@ mod tests {
         let about = About {
             name: "IMG_0042.HEIC",
             picture: Some("HEIC, 16-bit, 4032×3024".into()),
-            hdr: true,
+            range: Range::High,
         };
         let markdown = passport.markdown(&about);
 
@@ -1095,7 +1113,7 @@ mod tests {
         let untagged = Passport::new(None, &display, &ColorTransform::identity()).markdown(&About {
             name: "screenshot.png",
             picture: None,
-            hdr: false,
+            range: Range::Standard,
         });
         assert!(untagged.contains("says nothing"), "{untagged}");
         assert!(untagged.contains("nothing to convert"), "{untagged}");
@@ -1155,13 +1173,17 @@ mod tests {
             let markdown = passport.markdown(&About {
                 name: "phone.heic",
                 picture: None,
-                hdr: false,
+                range: Range::Managed,
             });
             assert!(
                 markdown.contains("| This file | code points 1/13/6: BT.709 primaries, sRGB curve |"),
                 "{markdown}"
             );
             assert!(!markdown.contains("untagged"), "{markdown}");
+            assert!(
+                markdown.contains("| The screen | standard dynamic range, colour managed by Windows |"),
+                "{markdown}"
+            );
         }
     }
 
@@ -1588,30 +1610,33 @@ mod tests {
         assert_eq!(Source::of(Some(&nearly)).matrix_into(&srgb), IDENTITY);
     }
 
-    /// An HDR surface takes scRGB, so the panel's own profile is not what a
-    /// picture is converted into there: the compositor does that last step,
-    /// and doing it here too would convert twice.
+    /// An HDR surface takes scRGB, and so does a display whose colour Windows
+    /// manages, so the panel's own profile is not what a picture is converted
+    /// into there: the compositor does that last step, and doing it here too
+    /// would convert twice.
     #[test]
-    fn an_hdr_screen_is_converted_into_scrgb_not_the_panels_profile() {
+    fn a_screen_windows_carries_onto_the_panel_is_converted_into_scrgb() {
         let p3 = ColorProfile::new_display_p3();
         let panel = Arc::new(p3.clone());
 
-        let sdr = primaries_for(&panel, false);
+        let sdr = primaries_for(&panel, Range::Standard);
         assert!(Arc::ptr_eq(&sdr, &panel), "a standard-range screen is converted into its panel's profile");
 
-        let hdr = primaries_for(&panel, true);
-        assert!(
-            close(
-                &Source::of(Some(&p3)).matrix_into(&hdr),
-                &ColorTransform::new(&p3, &ColorProfile::new_srgb()).matrix
-            ),
-            "a Display P3 picture on an HDR screen was not converted into BT.709 primaries"
-        );
-        assert!(
-            Arc::ptr_eq(&hdr, &primaries_for(&assumed_srgb(), true)),
-            "scRGB is one value, whatever the panel"
-        );
-        assert_eq!(profile_name(&hdr).as_deref(), Some("scRGB (HDR)"));
+        for (range, named) in [(Range::High, "scRGB (HDR)"), (Range::Managed, "scRGB (managed by Windows)")] {
+            let carried = primaries_for(&panel, range);
+            assert!(
+                close(
+                    &Source::of(Some(&p3)).matrix_into(&carried),
+                    &ColorTransform::new(&p3, &ColorProfile::new_srgb()).matrix
+                ),
+                "{range:?}: a Display P3 picture was not converted into BT.709 primaries"
+            );
+            assert!(
+                Arc::ptr_eq(&carried, &primaries_for(&assumed_srgb(), range)),
+                "{range:?}: scRGB is one value, whatever the panel"
+            );
+            assert_eq!(profile_name(&carried).as_deref(), Some(named));
+        }
     }
 
     /// A display profile is parsed once per file, and the same file hands

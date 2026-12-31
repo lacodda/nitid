@@ -141,6 +141,7 @@ See [The desktop's picture](/nitid/guides/the-desktop-picture/).
 | `NITID_INSTANCE_ID=<text>` | share a window only with launches carrying the same value, so a test never talks to the viewer you have open |
 | `NITID_SECOND_SCREEN_HERE=1` | let `D` open the other display as a plain window on this one, so the second screen can be exercised on a machine with a single display |
 | `NITID_SECOND_SCREEN_PROFILE=<file>` | convert the other display for the ICC profile in the file instead of the one Windows assigned to it, so a stand-in second screen can be a display of another colour; used by the two-display gate |
+| `NITID_MANAGED_DISPLAY=1` | treat every display as one whose colour Windows manages, which most displays cannot be; the surface and the passport follow |
 | `NITID_HANDOVER_REPORT=1` | print which process the foreground was offered to when a file is handed over; used by the one-window gate |
 | `NITID_FRAME_RECORD=<file>` | write every frame of the window into the file, `.png` or `.bmp`, over the last one, read back from what the window was given; how the interface is looked at where there is no screen to photograph |
 | `NITID_DESKTOP_RECORD=<file>` | write what the desktop would have been told into the file instead of changing the desktop's picture, so the whole way there can be run on a desktop that is not the test's to change |
