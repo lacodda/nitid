@@ -42,6 +42,10 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
+        env:
+          # Windows here has a display and a graphics adapter in software, so a
+          # test that finds neither has found a defect.
+          NITID_TESTS_SKIP_NOTHING: ${{ matrix.os == 'windows-latest' && '1' || '0' }}
       - name: Build
         run: cargo build --release
       # The one thing no test can ask: Windows itself, which takes the real
@@ -51,14 +55,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: .github/scripts/thumbnails-as-a-person.ps1 -Programs target/release
-
-  # rust-version is a promise to anyone building from source. Without a job
-  # that actually builds on it, the number silently rots the first time a new
-  # API is used — so read it from the manifest and hold it to it.
       - name: The release build puts a picture on the screen
         if: runner.os == 'Windows'
         shell: powershell
         run: .github/scripts/a-picture-on-screen.ps1 -Programs target/release
+
+  # rust-version is a promise to anyone building from source. Without a job
+  # that actually builds on it, the number silently rots the first time a new
+  # API is used — so read it from the manifest and hold it to it.
   msrv:
     name: msrv
     runs-on: ubuntu-latest

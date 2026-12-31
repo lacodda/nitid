@@ -9,8 +9,31 @@
 #[cfg(windows)]
 pub mod window;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Where cargo put a binary of this build. Asked of cargo rather than worked
+/// out from where the test itself is: that place moved between toolchains, and
+/// every test that looked there stopped finding the program.
+pub fn binary(name: &str) -> PathBuf {
+    PathBuf::from(match name {
+        "nitid.exe" => env!("CARGO_BIN_EXE_nitid"),
+        "nitidw.exe" => env!("CARGO_BIN_EXE_nitidw"),
+        other => panic!("{other} is not a binary of this build"),
+    })
+}
+
+/// The viewer that says on stderr what it does.
+pub fn viewer() -> PathBuf {
+    binary("nitid.exe")
+}
+
+/// A picture written by a third-party encoder, a shade of its own so no two
+/// are the same file.
+pub fn picture(path: &Path, shade: u8) {
+    let image = image::RgbImage::from_pixel(48, 32, image::Rgb([shade, 255 - shade, 128]));
+    image.save(path).expect("writing a picture");
+}
 
 /// Keep the viewer's own files — its settings, the folders it has been to —
 /// in `dir` while a gate runs it.
@@ -33,7 +56,7 @@ pub fn keep_data_in<'a>(command: &'a mut Command, dir: &Path) -> &'a mut Command
 }
 
 /// Where a viewer started by `keep_data_in` writes its Jump List.
-pub fn jump_list_file(dir: &Path) -> std::path::PathBuf {
+pub fn jump_list_file(dir: &Path) -> PathBuf {
     dir.join("jump-list")
 }
 

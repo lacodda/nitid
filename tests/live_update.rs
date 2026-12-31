@@ -30,21 +30,12 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOS
 use windows::core::HSTRING;
 use windows_registry::CURRENT_USER;
 
+use common::binary;
+
 /// How long an update is given, on a slow test machine.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Where cargo put a binary of this build. Asked of cargo rather than worked
-/// out from where the test itself is: that place moved between toolchains, and
-/// every test here stopped finding the program.
-fn binary(name: &str) -> PathBuf {
-    PathBuf::from(match name {
-        "nitid.exe" => env!("CARGO_BIN_EXE_nitid"),
-        "nitidw.exe" => env!("CARGO_BIN_EXE_nitidw"),
-        other => panic!("{other} is not a binary of this build"),
-    })
-}
 
 /// Both executables with `extra` on the end of each. A program does not read
 /// past its own image, so it runs the same and is a different file.

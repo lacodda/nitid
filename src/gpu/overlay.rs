@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn the_interface_is_the_colour_egui_asked_for() {
         let Some(column) = fill_and_read(srgb_surface(), egui::Color32::from_rgb(128, 128, 128)) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
 
@@ -541,7 +541,7 @@ mod tests {
             a: 1.0,
         };
         let Some(column) = composite_over(srgb_surface(), picture) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
 

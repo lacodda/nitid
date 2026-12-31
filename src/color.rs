@@ -1692,7 +1692,7 @@ mod tests {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         if !unsafe { GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool() {
-            eprintln!("skipping: this session has no display");
+            crate::testing::skip("this session has no display");
             return;
         }
         let end = info.szDevice.iter().position(|unit| *unit == 0).unwrap_or(info.szDevice.len());
@@ -1702,7 +1702,7 @@ mod tests {
         let by_driver = profile_path_of(unsafe { CreateDCW(w!("DISPLAY"), None, None, None) });
         let by_name = display_profile_path(&device);
         if by_driver.is_none() && by_name.is_none() {
-            eprintln!("skipping: Windows names no profile for {device} here");
+            eprintln!("nothing to compare: Windows names no profile for {device} here");
             return;
         }
         assert_eq!(by_name, by_driver, "{device} was read as another display's profile");

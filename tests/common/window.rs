@@ -7,7 +7,7 @@
 //! reader, which is where a control is found by its name.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, BSTR};
 
 /// How long the window is given to show a change: a slow test machine's worth.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A letter key by its virtual code and the scan code a US keyboard gives it.
 ///
@@ -36,12 +36,12 @@ pub const ESCAPE: Key = (0x1B, 0x01);
 
 /// The viewer with its window up. Closed, and waited for, when it is dropped.
 pub struct Viewer {
-    process: Child,
+    process: Running,
     window: HWND,
     frames: Option<PathBuf>,
     /// Its settings go here when it closes, not into those of whoever runs the
     /// test.
-    _data: tempfile::TempDir,
+    data: tempfile::TempDir,
 }
 
 impl Viewer {
@@ -61,9 +61,9 @@ impl Viewer {
         // SAFETY: changes only what this thread is told.
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let data = tempfile::tempdir().expect("a place for settings");
-        let kept = data.path().join("lacodda").join("nitid");
-        std::fs::create_dir_all(&kept).expect("a place for settings");
-        std::fs::write(kept.join("settings.conf"), settings).expect("writing the settings");
+        let kept = settings_in(data.path());
+        std::fs::create_dir_all(kept.parent().expect("a folder of its own")).expect("a place for settings");
+        std::fs::write(kept, settings).expect("writing the settings");
         let frames = recorded.then(|| data.path().join("frame.png"));
         let process = super::keep_data_in(&mut Command::new(env!("CARGO_BIN_EXE_nitid")), data.path())
             .arg(picture)
@@ -72,34 +72,17 @@ impl Viewer {
             .spawn()
             .expect("starting the viewer");
 
-        let deadline = Instant::now() + PATIENCE;
-        let window = loop {
-            if let Some(window) = window_of(process.id()) {
-                break window;
-            }
-            assert!(Instant::now() < deadline, "the viewer never showed a window");
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let process = Running(process);
+        let window = window_once_up(process.0.id());
         // Behind every other window: whoever is at the machine goes on with
         // what they were doing, and their pointer does not cross the test.
         // SAFETY: a change of the order of a window that is up.
         let _ = unsafe { SetWindowPos(window, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
-        Self {
-            process,
-            window,
-            frames,
-            _data: data,
-        }
+        Self { process, window, frames, data }
     }
 
-    pub fn press(&self, (virtual_key, scan_code): Key) {
-        let down = 1 | (scan_code << 16);
-        let up = down | (1 << 30) | (1 << 31);
-        // SAFETY: posting to a window of a process this test started.
-        unsafe {
-            PostMessageW(Some(self.window), WM_KEYDOWN, WPARAM(usize::from(virtual_key)), LPARAM(down as isize)).expect("posting the key");
-            PostMessageW(Some(self.window), WM_KEYUP, WPARAM(usize::from(virtual_key)), LPARAM(up as isize)).expect("posting the key");
-        }
+    pub fn press(&self, key: Key) {
+        press(self.window, key);
     }
 
     /// Turn the wheel over the middle of the window, away from oneself.
@@ -209,8 +192,20 @@ impl Viewer {
         }
     }
 
+    /// The file it keeps its settings in.
+    pub fn settings(&self) -> PathBuf {
+        settings_in(self.data.path())
+    }
+
+    /// Close it as a person does, and see it end.
+    pub fn close(&mut self) {
+        // SAFETY: posting to a window of a process this test started.
+        unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.expect("closing the window");
+        ends_within(&mut self.process.0, PATIENCE).expect("the viewer did not close");
+    }
+
     pub fn is_running(&mut self) -> bool {
-        matches!(self.process.try_wait(), Ok(None))
+        matches!(self.process.0.try_wait(), Ok(None))
     }
 
     pub fn title(&self) -> String {
@@ -250,26 +245,89 @@ impl Viewer {
     }
 }
 
-impl Drop for Viewer {
+fn settings_in(data: &Path) -> PathBuf {
+    data.join("lacodda").join("nitid").join("settings.conf")
+}
+
+/// A program a test started: asked to close, and waited for, however the test
+/// ends.
+pub struct Running(pub Child);
+
+impl Drop for Running {
     fn drop(&mut self) {
-        // SAFETY: as above.
-        let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.process.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if let Some(window) = window_of(self.0.id()) {
+            // SAFETY: posting to a window of a process this test started.
+            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         }
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        if ends_within(&mut self.0, Duration::from_secs(10)).is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Wait for a process to end by itself, and say how it did.
+pub fn ends_within(child: &mut Child, patience: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + patience;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+/// Press a key on the window: down and up, with the scan code that turns it
+/// into its letter.
+pub fn press(window: HWND, (virtual_key, scan_code): Key) {
+    let down = 1 | (scan_code << 16);
+    let up = down | (1 << 30) | (1 << 31);
+    // SAFETY: posting to a window of a process this test started.
+    unsafe {
+        PostMessageW(Some(window), WM_KEYDOWN, WPARAM(usize::from(virtual_key)), LPARAM(down as isize)).expect("posting the key");
+        PostMessageW(Some(window), WM_KEYUP, WPARAM(usize::from(virtual_key)), LPARAM(up as isize)).expect("posting the key");
+    }
+}
+
+/// The window of a process that is starting.
+#[track_caller]
+pub fn window_once_up(process: u32) -> HWND {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(window) = window_of(process) {
+            return window;
+        }
+        assert!(Instant::now() < deadline, "the viewer never showed a window");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait for the title to say something, and return what it says.
+#[track_caller]
+pub fn title_saying(window: HWND, wanted: &str) -> String {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let now = title(window);
+        if now.starts_with(wanted) {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "the title never said {wanted:?}; it says {now:?}");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 /// The visible window of a process, once it has one.
-fn window_of(process: u32) -> Option<HWND> {
-    struct Search {
+pub fn window_of(process: u32) -> Option<HWND> {
+    window_titled(process, "nitid")
+}
+
+/// The same, whose title ends in `ending`: a viewer that shows a picture on
+/// two displays has a window on each.
+pub fn window_titled(process: u32, ending: &str) -> Option<HWND> {
+    struct Search<'a> {
         process: u32,
+        ending: &'a str,
         found: Option<HWND>,
     }
     unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
@@ -278,19 +336,19 @@ fn window_of(process: u32) -> Option<HWND> {
         let mut owner = 0u32;
         // SAFETY: plain queries about a window handle Windows just gave us.
         unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-        if owner == search.process && unsafe { IsWindowVisible(window) }.as_bool() && title(window).ends_with("nitid") {
+        if owner == search.process && unsafe { IsWindowVisible(window) }.as_bool() && title(window).ends_with(search.ending) {
             search.found = Some(window);
             return false.into();
         }
         true.into()
     }
-    let mut search = Search { process, found: None };
+    let mut search = Search { process, ending, found: None };
     // SAFETY: the callback only touches `search`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut search as *mut _ as isize)) };
     search.found
 }
 
-fn title(window: HWND) -> String {
+pub fn title(window: HWND) -> String {
     let mut text = [0u16; 512];
     // SAFETY: the buffer is as long as it says.
     let length = unsafe { GetWindowTextW(window, &mut text) };

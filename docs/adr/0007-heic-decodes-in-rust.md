@@ -100,7 +100,7 @@ What this costs, plainly:
   photograph, and the promise of a picture before the wait is noticed does not
   hold for this format yet.
 
-Both are entered in `План.md` as work, not accepted as the finished state.
+Both are entered in the plan as work, not accepted as the finished state.
 Either is fixed the same way: by reaching the decoder's YUV output before it is
 converted, which needs `heif-oxide` to expose it or nitid to decode the HEVC
 itself. Nothing in this decision blocks that — the profile is read from a

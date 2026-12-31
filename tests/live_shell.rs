@@ -18,95 +18,20 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
-};
-use windows::core::BOOL;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
 
-/// How long the window is given to show a change, on a slow test machine.
-const PATIENCE: Duration = Duration::from_secs(20);
-
-/// Where cargo put a binary of this build. Asked of cargo rather than worked
-/// out from where the test itself is: that place moved between toolchains, and
-/// every test here stopped finding the program.
-fn binary(name: &str) -> PathBuf {
-    PathBuf::from(match name {
-        "nitid.exe" => env!("CARGO_BIN_EXE_nitid"),
-        "nitidw.exe" => env!("CARGO_BIN_EXE_nitidw"),
-        other => panic!("{other} is not a binary of this build"),
-    })
-}
-
-/// A picture written by a third-party encoder, a shade of its own.
-fn picture(path: &Path, shade: u8) {
-    let image = image::RgbImage::from_pixel(48, 32, image::Rgb([shade, 255 - shade, 128]));
-    image.save(path).expect("writing a picture");
-}
+use common::window::{PATIENCE, Running, ends_within, title, title_saying, window_once_up};
+use common::{binary, picture};
 
 /// An instance of this test's own, so nothing here talks to the viewer — or
 /// the resident — of whoever runs it.
 fn instance_id(tag: &str) -> String {
     format!("shell{}{tag}", std::process::id())
-}
-
-/// The viewer's visible window, once it has one.
-fn window_of(process: u32) -> Option<HWND> {
-    struct Search {
-        process: u32,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
-        // SAFETY: `search` is the struct below, alive for the enumeration.
-        let search = unsafe { &mut *(search.0 as *mut Search) };
-        let mut owner = 0u32;
-        // SAFETY: plain queries about a window handle Windows just gave us.
-        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-        if owner == search.process && unsafe { IsWindowVisible(window) }.as_bool() && title(window).ends_with("nitid") {
-            search.found = Some(window);
-            return false.into();
-        }
-        true.into()
-    }
-    let mut search = Search { process, found: None };
-    // SAFETY: the callback only touches `search`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut search as *mut _ as isize)) };
-    search.found
-}
-
-fn title(window: HWND) -> String {
-    let mut text = [0u16; 512];
-    // SAFETY: the buffer is as long as it says.
-    let length = unsafe { GetWindowTextW(window, &mut text) };
-    String::from_utf16_lossy(&text[..length.max(0) as usize])
-}
-
-fn window_once_up(process: u32) -> HWND {
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        if let Some(window) = window_of(process) {
-            return window;
-        }
-        assert!(Instant::now() < deadline, "the viewer never showed a window");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Wait for the title to say something, and return what it says.
-fn title_saying(window: HWND, wanted: &str) -> String {
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let now = title(window);
-        if now.starts_with(wanted) {
-            return now;
-        }
-        assert!(Instant::now() < deadline, "the title never said {wanted:?}; it says {now:?}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// What Windows sends of the space bar, with its scan code: it went down, it
@@ -134,34 +59,6 @@ fn let_go_of_space(window: HWND) {
             PostMessageW(Some(window), WM_KEYDOWN, WPARAM(SPACE), LPARAM(DOWN_STILL)).expect("posting the key");
         }
         PostMessageW(Some(window), WM_KEYUP, WPARAM(SPACE), LPARAM(UP)).expect("posting the key");
-    }
-}
-
-/// Wait for a process to end by itself, and say whether it did.
-fn ends_within(child: &mut Child, patience: Duration) -> Option<std::process::ExitStatus> {
-    let deadline = Instant::now() + patience;
-    while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Some(status);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    None
-}
-
-/// A process this test started, closed and waited for however the test ends.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Some(window) = window_of(self.0.id()) {
-            // SAFETY: as above.
-            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
-        if ends_within(&mut self.0, Duration::from_secs(10)).is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
     }
 }
 

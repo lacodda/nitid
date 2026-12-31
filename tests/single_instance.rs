@@ -13,10 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-/// The binary under test, built by cargo alongside this test.
-fn viewer() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nitid"))
-}
+use common::window::window_of;
+use common::{picture, viewer};
 
 /// A channel name nothing else will use.
 ///
@@ -24,15 +22,6 @@ fn viewer() -> PathBuf {
 /// open — and, worse, would pass or fail depending on that.
 fn instance_id(tag: &str) -> String {
     format!("test{}{tag}", std::process::id())
-}
-
-/// A small PNG, written by the `image` crate rather than by nitid's own code.
-fn picture(path: &Path, shade: u8) {
-    let mut pixels = image::RgbImage::new(64, 48);
-    for pixel in pixels.pixels_mut() {
-        *pixel = image::Rgb([shade, shade / 2, 255 - shade]);
-    }
-    pixels.save(path).expect("writing the fixture");
 }
 
 /// Start a viewer that stays up, and wait until it is showing something.
@@ -300,34 +289,6 @@ fn a_launch_with_nobody_listening_opens_a_window() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("first pixels in"), "a cold start showed no picture; stderr was:\n{stderr}");
-}
-
-/// The viewer's visible window, once it has one.
-fn window_of(process: u32) -> Option<windows::Win32::Foundation::HWND> {
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
-    use windows::core::BOOL;
-
-    struct Search {
-        process: u32,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
-        // SAFETY: `search` is the struct below, alive for the enumeration.
-        let search = unsafe { &mut *(search.0 as *mut Search) };
-        let mut owner = 0u32;
-        // SAFETY: plain queries about a window handle Windows just gave us.
-        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-        if owner == search.process && unsafe { IsWindowVisible(window) }.as_bool() {
-            search.found = Some(window);
-            return false.into();
-        }
-        true.into()
-    }
-    let mut search = Search { process, found: None };
-    // SAFETY: the callback only touches `search`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut search as *mut _ as isize)) };
-    search.found
 }
 
 /// A minimised window handed a file comes back in front, not only back.

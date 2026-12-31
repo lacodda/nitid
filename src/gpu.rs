@@ -1800,7 +1800,7 @@ mod tests {
     fn a_transparent_pixel_shows_the_backdrop_that_was_chosen() {
         let clear = [0u8, 0, 0, 0];
         let Some(scene) = draw_offscreen_on(srgb_surface(), &ColorTransform::identity(), &clear, Depth::Eight, Backdrop::Scene) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
 
@@ -1832,7 +1832,7 @@ mod tests {
         let expected = [b, g, r];
         for output in [srgb_surface(), plain_surface()] {
             let Some(cleared) = clear_offscreen(output) else {
-                eprintln!("skipping: no graphics adapter here");
+                crate::testing::skip("no graphics adapter here");
                 return;
             };
             let shown = draw_offscreen_on(output, &ColorTransform::identity(), &[0, 0, 0, 0], Depth::Eight, Backdrop::Scene).expect("an adapter");
@@ -1935,7 +1935,7 @@ mod tests {
         let width = 36;
         let clear = [0u8, 0, 0, 0];
         let Some(row) = draw_row_offscreen(srgb_surface(), &ColorTransform::identity(), &clear, Depth::Eight, Backdrop::Checker, width) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
 
@@ -1972,7 +1972,7 @@ mod tests {
     fn the_backdrop_leaves_an_opaque_pixel_alone() {
         let opaque = [128u8, 128, 128, 255];
         let Some(scene) = draw_offscreen_on(srgb_surface(), &ColorTransform::identity(), &opaque, Depth::Eight, Backdrop::Scene) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         for backdrop in [Backdrop::Checker, Backdrop::Black, Backdrop::White] {
@@ -2152,7 +2152,7 @@ mod tests {
     fn the_zebra_marks_a_blown_highlight() {
         let white = [255u8, 255, 255, 255];
         let Some(row) = draw_row_with_zebra(srgb_surface(), &ColorTransform::identity(), &white, Depth::Eight, 64) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
 
@@ -2171,7 +2171,7 @@ mod tests {
     fn the_zebra_leaves_an_unclipped_picture_alone() {
         let mid = [128u8, 128, 128, 255];
         let Some(with) = draw_row_with_zebra(srgb_surface(), &ColorTransform::identity(), &mid, Depth::Eight, 64) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         let without = draw_row_offscreen(srgb_surface(), &ColorTransform::identity(), &mid, Depth::Eight, Backdrop::default(), 64)
@@ -2194,7 +2194,7 @@ mod tests {
         let black = [0u8, 0, 0, 255];
         let white = [255u8, 255, 255, 255];
         let Some(shadows) = draw_row_with_zebra(srgb_surface(), &ColorTransform::identity(), &black, Depth::Eight, 64) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         let highlights = draw_row_with_zebra(srgb_surface(), &ColorTransform::identity(), &white, Depth::Eight, 64).expect("the adapter answered a moment ago");
@@ -2235,7 +2235,7 @@ mod tests {
     fn the_zebra_judges_the_file_rather_than_the_display() {
         let mid = [128u8, 128, 128, 255];
         let Some(row) = draw_row_with_zebra(srgb_surface(), &wide_gamut_transform(), &mid, Depth::Eight, 64) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
 
@@ -2262,7 +2262,7 @@ mod tests {
         let full = 0xffffu16.to_ne_bytes();
         let pixel: Vec<u8> = [full, full, full, full].concat();
         let Some(row) = draw_row_with_zebra(srgb_surface(), &ColorTransform::identity(), &pixel, Depth::Sixteen, 64) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         assert!(
@@ -2803,7 +2803,7 @@ mod tests {
         let pixel = [128, 128, 128, 255];
 
         let Some(sdr) = draw_offscreen(srgb_surface(), &transform, pixel) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         let hdr = draw_offscreen(hdr_surface(), &transform, pixel).expect("the adapter answered once already");
@@ -2836,7 +2836,7 @@ mod tests {
         transform.matrix = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]];
 
         let Some(hdr) = draw_offscreen(hdr_surface(), &transform, [255, 255, 255, 255]) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         assert!(hdr[0] > 1.5, "white doubled should reach past SDR white rather than stop at it: {hdr:?}");
@@ -2861,7 +2861,7 @@ mod tests {
         for (pixel, expected) in [([255, 0, 0, 255], [1.2249, -0.0421, -0.0196]), ([0, 255, 0, 255], [-0.2249, 1.0421, -0.0786])] {
             for surface in [hdr_surface(), managed_surface()] {
                 let Some(shown) = draw_offscreen(surface, &transform, pixel) else {
-                    eprintln!("skipping: no graphics adapter here");
+                    crate::testing::skip("no graphics adapter here");
                     return;
                 };
                 assert!(
@@ -2894,11 +2894,11 @@ mod tests {
         }
 
         let Some(eight) = draw_offscreen(srgb_surface(), &transform, narrow) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         let Some(sixteen) = draw_offscreen_at(srgb_surface(), &transform, &wide, Depth::Sixteen) else {
-            eprintln!("skipping: the adapter has no wide textures");
+            crate::testing::skip("the adapter has no wide textures");
             return;
         };
 
@@ -3133,7 +3133,7 @@ mod tests {
     #[test]
     fn each_pane_holds_the_whole_picture() {
         let Some(row) = draw_two_panes([(0, 0, 4, 1), (6, 0, 4, 1)], 10) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         assert_eq!(row.iter().collect::<String>(), "RRGG..RRGG", "the panes do not each hold the picture");
@@ -3149,7 +3149,7 @@ mod tests {
         assert_eq!(inside((u32::MAX, 0, u32::MAX, 1), (10, 3)), None, "the arithmetic wrapped");
 
         let Some(row) = draw_two_panes([(0, 0, 4, 1), (6, 0, 400, 1)], 10) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         assert_eq!(
@@ -3426,7 +3426,7 @@ mod tests {
         let view = View::new((64, 48), (128, 96), 1.0);
 
         let Some(whole) = draw_tiled(&image, 4096, &view, Orientation::Normal, (128, 96)) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         // A limit that cuts this picture into a grid of tiles in both axes.
@@ -3449,7 +3449,7 @@ mod tests {
         view.zoom_at(24.0, (128.0, 128.0));
 
         let Some(whole) = draw_tiled(&image, 4096, &view, Orientation::Normal, (256, 256)) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         let tiled = draw_tiled(&image, 6, &view, Orientation::Normal, (256, 256)).expect("the adapter answered once already");
@@ -3475,7 +3475,7 @@ mod tests {
             Orientation::Transpose,
         ] {
             let Some(whole) = draw_tiled(&image, 4096, &view, orientation, (128, 128)) else {
-                eprintln!("skipping: no graphics adapter here");
+                crate::testing::skip("no graphics adapter here");
                 return;
             };
             let tiled = draw_tiled(&image, 20, &view, orientation, (128, 128)).expect("the adapter answered once already");
@@ -3496,7 +3496,7 @@ mod tests {
         view.pan((17.0, -23.0));
 
         let Some(whole) = draw_tiled(&image, 4096, &view, Orientation::Normal, (160, 160)) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         let tiled = draw_tiled(&image, 14, &view, Orientation::Normal, (160, 160)).expect("the adapter answered once already");
@@ -3678,14 +3678,14 @@ mod tests {
     fn the_tile_limit_lever_never_exceeds_the_device() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
-            eprintln!("skipping: no graphics adapter here");
+            crate::testing::skip("no graphics adapter here");
             return;
         };
         let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
             ..Default::default()
         })) else {
-            eprintln!("skipping: no device here");
+            crate::testing::skip("no device here");
             return;
         };
         let device_limit = device.limits().max_texture_dimension_2d;
@@ -3830,7 +3830,7 @@ mod tests {
     #[test]
     fn a_picture_drawn_for_two_screens_is_encoded_for_each() {
         let Some(mut pictures) = headless(srgb_surface()) else {
-            eprintln!("skipping: no device here");
+            crate::testing::skip("no device here");
             return;
         };
         pictures.set_image(&grey(128, 4), None);
@@ -3893,7 +3893,7 @@ mod tests {
     #[test]
     fn a_picture_is_converted_for_the_display_each_screen_is_on() {
         let Some(mut pictures) = headless(srgb_surface()) else {
-            eprintln!("skipping: no device here");
+            crate::testing::skip("no device here");
             return;
         };
         let p3 = moxcms::ColorProfile::new_display_p3();
@@ -3931,7 +3931,7 @@ mod tests {
     #[test]
     fn white_stays_white_through_a_conversion() {
         let Some(mut pictures) = headless(srgb_surface()) else {
-            eprintln!("skipping: no device here");
+            crate::testing::skip("no device here");
             return;
         };
         let laptop = color::assumed_srgb();
@@ -3951,7 +3951,7 @@ mod tests {
     #[test]
     fn a_screen_windows_carries_is_converted_into_scrgb_whatever_the_panel() {
         let Some(mut pictures) = headless(srgb_surface()) else {
-            eprintln!("skipping: no device here");
+            crate::testing::skip("no device here");
             return;
         };
         let p3 = moxcms::ColorProfile::new_display_p3();
@@ -3978,7 +3978,7 @@ mod tests {
     #[test]
     fn encoding_for_a_screen_is_not_a_change_to_the_picture() {
         let Some(mut pictures) = headless(srgb_surface()) else {
-            eprintln!("skipping: no device here");
+            crate::testing::skip("no device here");
             return;
         };
         pictures.set_image(&grey(200, 2), None);
@@ -4006,7 +4006,7 @@ mod tests {
     #[test]
     fn a_pipeline_is_built_once_per_format() {
         let Some(mut pictures) = headless(srgb_surface()) else {
-            eprintln!("skipping: no device here");
+            crate::testing::skip("no device here");
             return;
         };
         let srgb = pictures.pipeline_for(srgb_surface().format);

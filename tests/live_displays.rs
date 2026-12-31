@@ -21,84 +21,16 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
-};
-use windows::core::BOOL;
+use common::window::{Key, Running, press, window_titled};
 
 /// How long the viewer is given to say something, on a slow test machine.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+const D: Key = (b'D', 0x20);
+
 /// What the stand-in television's profile calls itself: a name no display
 /// this runs on is going to have.
 const TELEVISION: &str = "nitid gate television (Display P3)";
-
-/// The viewer's visible window with the chrome, once it has one: the one
-/// whose title names the program at the end.
-fn window_of(process: u32) -> Option<HWND> {
-    struct Search {
-        process: u32,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
-        // SAFETY: `search` is the struct below, alive for the enumeration.
-        let search = unsafe { &mut *(search.0 as *mut Search) };
-        let mut owner = 0u32;
-        // SAFETY: plain queries about a window handle Windows just gave us.
-        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-        if owner == search.process && unsafe { IsWindowVisible(window) }.as_bool() && title(window).ends_with(" — nitid") {
-            search.found = Some(window);
-            return false.into();
-        }
-        true.into()
-    }
-    let mut search = Search { process, found: None };
-    // SAFETY: the callback only touches `search`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut search as *mut _ as isize)) };
-    search.found
-}
-
-fn title(window: HWND) -> String {
-    let mut text = [0u16; 512];
-    // SAFETY: the buffer is as long as it says.
-    let length = unsafe { GetWindowTextW(window, &mut text) };
-    String::from_utf16_lossy(&text[..length.max(0) as usize])
-}
-
-/// Press `D` on the window: down and up, with its virtual key and the scan
-/// code of the key in that place, which is what the viewer reads letters by.
-fn press_d(window: HWND) {
-    const D: usize = 0x44;
-    let down = 1 | (0x20 << 16);
-    let up = down | (1 << 30) | (1 << 31);
-    // SAFETY: posting to a window of a process this test started.
-    unsafe {
-        PostMessageW(Some(window), WM_KEYDOWN, WPARAM(D), LPARAM(down as isize)).expect("posting the key");
-        PostMessageW(Some(window), WM_KEYUP, WPARAM(D), LPARAM(up as isize)).expect("posting the key");
-    }
-}
-
-/// A viewer this test started, closed and waited for however the test ends.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Some(window) = window_of(self.0.id()) {
-            // SAFETY: as above.
-            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.0.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 /// The lines the viewer writes to stderr, read as they come.
 struct Said {
@@ -171,25 +103,26 @@ fn the_other_display_is_converted_for_its_own_profile() {
     let running = Running(child);
 
     let Some(main) = said.line_with("nitid: display profile: ") else {
-        eprintln!("skipping: the viewer could not open a window here:\n{}", said.all());
+        nitid::testing::skip(&format!("the viewer could not open a window here:\n{}", said.all()));
         return;
     };
     assert!(!main.contains(TELEVISION), "the main window was given the other display's profile: {main}");
     if said.line_with("first pixels in").is_none() {
-        eprintln!("skipping: the viewer drew nothing here:\n{}", said.all());
+        nitid::testing::skip(&format!("the viewer drew nothing here:\n{}", said.all()));
         return;
     }
 
     let deadline = Instant::now() + PATIENCE;
     let window = loop {
-        if let Some(window) = window_of(running.0.id()) {
+        // The one with the picture's name: the program says its own first.
+        if let Some(window) = window_titled(running.0.id(), " — nitid") {
             break window;
         }
         assert!(Instant::now() < deadline, "the viewer never showed its window:\n{}", said.all());
         std::thread::sleep(Duration::from_millis(50));
     };
 
-    press_d(window);
+    press(window, D);
     let opened = said
         .line_with("other display opened")
         .unwrap_or_else(|| panic!("D opened no other display:\n{}", said.all()));

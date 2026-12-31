@@ -17,19 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The binary under test, built by cargo alongside this test.
-fn viewer() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nitid"))
-}
-
-/// A small PNG, written by the `image` crate rather than by nitid's own code.
-fn picture(path: &Path, shade: u8) {
-    let mut pixels = image::RgbImage::new(64, 48);
-    for pixel in pixels.pixels_mut() {
-        *pixel = image::Rgb([shade, 255 - shade, shade / 2]);
-    }
-    pixels.save(path).expect("writing the fixture");
-}
+use common::{picture, viewer};
 
 /// Where the viewer keeps its list, under the data folder a gate gave it.
 fn recent_file(data: &Path) -> PathBuf {
@@ -110,7 +98,7 @@ fn a_viewer_started_bare_opens_on_where_it_has_been() {
     .expect("a bare start never drew its first screen");
 
     if !said.contains("gpu ready") {
-        eprintln!("skipping: the viewer could not open a window here:\n{said}");
+        nitid::testing::skip(&format!("the viewer could not open a window here:\n{said}"));
         return;
     }
     assert!(
@@ -142,7 +130,7 @@ fn a_picture_shown_is_remembered_for_the_next_start() {
     .expect("the viewer never showed the picture");
 
     if !said.contains("first pixels in") {
-        eprintln!("skipping: the viewer could not open a window here:\n{said}");
+        nitid::testing::skip(&format!("the viewer could not open a window here:\n{said}"));
         return;
     }
     let list = std::fs::read_to_string(recent_file(data.path())).expect("the viewer wrote no list of where it has been");
@@ -204,7 +192,7 @@ fn the_jump_list_is_where_the_viewer_has_been() {
     )
     .expect("the viewer never showed the picture");
     if !said.contains("first pixels in") {
-        eprintln!("skipping: the viewer could not open a window here:\n{said}");
+        nitid::testing::skip(&format!("the viewer could not open a window here:\n{said}"));
         return;
     }
 
@@ -246,7 +234,7 @@ fn a_folder_taken_off_the_jump_list_is_forgotten() {
     )
     .expect("a bare start never drew its first screen");
     if !said.contains("gpu ready") {
-        eprintln!("skipping: the viewer could not open a window here:\n{said}");
+        nitid::testing::skip(&format!("the viewer could not open a window here:\n{said}"));
         return;
     }
 
