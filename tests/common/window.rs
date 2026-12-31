@@ -1,8 +1,10 @@
 //! A viewer started for a test, driven and read from outside.
 //!
 //! Keys are posted to its window as messages, the way it is driven where there
-//! is no desktop to type at. What it shows is read from its title and from the
-//! frames it was asked to write down (`NITID_FRAME_RECORD`).
+//! is no desktop to type at, and so is the pointer: the real one stays where the
+//! person left it. What it shows is read from its title, from the frames it was
+//! asked to write down (`NITID_FRAME_RECORD`), and from what it tells a screen
+//! reader, which is where a control is found by its name.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -10,27 +12,33 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::SystemServices::MK_LBUTTON;
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_NamePropertyId};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WHEEL_DELTA, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    EnumWindows, GetClientRect, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsWindowVisible, PostMessageW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WHEEL_DELTA, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, BSTR};
 
 /// How long the window is given to show a change: a slow test machine's worth.
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A letter key by its virtual code and the scan code a US keyboard gives it.
 ///
-/// Letters only: a key posted as a message comes with no character, and a
-/// letter is the one thing the viewer reads off the key itself.
+/// Letters, and keys with a name of their own: a key posted as a message comes
+/// with no character, so a digit or a sign says nothing.
 pub type Key = (u8, u32);
+
+pub const ESCAPE: Key = (0x1B, 0x01);
 
 /// The viewer with its window up. Closed, and waited for, when it is dropped.
 pub struct Viewer {
     process: Child,
     window: HWND,
-    frames: PathBuf,
+    frames: Option<PathBuf>,
     /// Its settings go here when it closes, not into those of whoever runs the
     /// test.
     _data: tempfile::TempDir,
@@ -38,12 +46,29 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn open(picture: &Path) -> Self {
+        Self::start(picture, "", true)
+    }
+
+    /// The same, with these lines in its settings and no record of its frames:
+    /// one takes a debug build the better part of a second.
+    pub fn open_unrecorded(picture: &Path, settings: &str) -> Self {
+        Self::start(picture, settings, false)
+    }
+
+    fn start(picture: &Path, settings: &str, recorded: bool) -> Self {
+        // A test is not told of a display's scale unless it asks to be, and
+        // Windows then gives it made-up pixels for every window that was.
+        // SAFETY: changes only what this thread is told.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let data = tempfile::tempdir().expect("a place for settings");
-        let frames = data.path().join("frame.png");
+        let kept = data.path().join("lacodda").join("nitid");
+        std::fs::create_dir_all(&kept).expect("a place for settings");
+        std::fs::write(kept.join("settings.conf"), settings).expect("writing the settings");
+        let frames = recorded.then(|| data.path().join("frame.png"));
         let process = super::keep_data_in(&mut Command::new(env!("CARGO_BIN_EXE_nitid")), data.path())
             .arg(picture)
             .env("NITID_NO_SINGLE_INSTANCE", "1")
-            .env("NITID_FRAME_RECORD", &frames)
+            .envs(frames.iter().map(|frames| ("NITID_FRAME_RECORD", frames)))
             .spawn()
             .expect("starting the viewer");
 
@@ -53,8 +78,12 @@ impl Viewer {
                 break window;
             }
             assert!(Instant::now() < deadline, "the viewer never showed a window");
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
         };
+        // Behind every other window: whoever is at the machine goes on with
+        // what they were doing, and their pointer does not cross the test.
+        // SAFETY: a change of the order of a window that is up.
+        let _ = unsafe { SetWindowPos(window, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
         Self {
             process,
             window,
@@ -96,6 +125,94 @@ impl Viewer {
         }
     }
 
+    /// Press the left button of the mouse on a point of the window, in its own
+    /// physical pixels.
+    ///
+    /// All of it at once: the real pointer is somewhere else, so Windows
+    /// answers a posted movement with word that the pointer has left, and a
+    /// press whose pointer leaves before the button is let go is no click.
+    pub fn click(&self, at: POINT) {
+        let there = LPARAM(((at.y as u16 as isize) << 16) | at.x as u16 as isize);
+        let held = WPARAM(MK_LBUTTON.0 as usize);
+        for (message, with) in [(WM_MOUSEMOVE, WPARAM(0)), (WM_LBUTTONDOWN, held), (WM_LBUTTONUP, WPARAM(0))] {
+            // SAFETY: posting to a window of a process this test started.
+            unsafe { PostMessageW(Some(self.window), message, with, there) }.expect("pressing the button");
+        }
+    }
+
+    /// Make what is inside the window's frame this many logical pixels.
+    pub fn resize(&self, (width, height): (u32, u32)) {
+        let physical = |points: u32| (points as f32 * self.scale_factor()).round() as i32;
+        let (mut inside, mut whole) = (RECT::default(), RECT::default());
+        // SAFETY: queries about a window that is up, and a change of its size.
+        unsafe {
+            GetClientRect(self.window, &mut inside).expect("the window has a size");
+            GetWindowRect(self.window, &mut whole).expect("the window has a size");
+            SetWindowPos(
+                self.window,
+                None,
+                0,
+                0,
+                physical(width) + (whole.right - whole.left) - inside.right,
+                physical(height) + (whole.bottom - whole.top) - inside.bottom,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .expect("the window takes another size");
+    }
+
+    /// The middle of the control called `name`, in the window's own physical
+    /// pixels, if there is one now: found as a screen reader finds it.
+    pub fn control(&self, name: &str) -> Option<POINT> {
+        // SAFETY: asking for what COM needs once a thread; asked again, it
+        // says so and does nothing.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // SAFETY: Windows' own class, asked for by its own name; the calls
+        // after it are queries about a window that is up.
+        unsafe {
+            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).expect("Windows has UI Automation");
+            let called = automation
+                .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(BSTR::from(name)))
+                .expect("a condition on a name");
+            let there = automation
+                .ElementFromHandle(self.window)
+                .ok()?
+                .FindFirst(TreeScope_Descendants, &called)
+                .ok()?
+                .CurrentBoundingRectangle()
+                .ok()?;
+            let mut origin = POINT::default();
+            let _ = ClientToScreen(self.window, &mut origin);
+            Some(POINT {
+                x: (there.left + there.right) / 2 - origin.x,
+                y: (there.top + there.bottom) / 2 - origin.y,
+            })
+        }
+    }
+
+    /// Wait for the control called `name` to be there, or to be gone.
+    #[track_caller]
+    pub fn waits_for(&self, name: &str, there: bool) -> Option<POINT> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let found = self.control(name);
+            if found.is_some() == there {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{name:?} is {}, titled {:?}",
+                if there { "nowhere" } else { "still there" },
+                self.title()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.process.try_wait(), Ok(None))
+    }
+
     pub fn title(&self) -> String {
         title(self.window)
     }
@@ -110,10 +227,11 @@ impl Viewer {
     /// it. The last answer is what a failure shows.
     #[track_caller]
     pub fn until<T: std::fmt::Debug>(&self, look: impl Fn(&str, &image::RgbImage) -> Option<T>, right: impl Fn(&T) -> bool) -> T {
+        let frames = self.frames.as_ref().expect("a viewer that records its frames");
         let deadline = Instant::now() + PATIENCE;
         let mut last = None;
         loop {
-            if let Some(frame) = image::open(&self.frames).ok().map(|frame| frame.to_rgb8()) {
+            if let Some(frame) = image::open(frames).ok().map(|frame| frame.to_rgb8()) {
                 let seen = look(&self.title(), &frame);
                 if let Some(answer) = seen {
                     if right(&answer) {

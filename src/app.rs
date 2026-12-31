@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::monitor::MonitorHandle;
@@ -496,6 +496,14 @@ struct App {
     /// for, so a drag within one display asks nothing at all.
     on_display: Option<MonitorHandle>,
     cursor: PhysicalPosition<f64>,
+    /// The pointer has come into the window and has not said where it is.
+    ///
+    /// winit says nothing of a movement to where the pointer already was, and
+    /// having left in between does not count for it. The interface forgets the
+    /// place when the pointer leaves, so a press after a dialog was closed
+    /// from the keyboard, or after Alt+Tab, fell on nothing until the mouse
+    /// was moved.
+    entered: Option<DeviceId>,
     dragging: bool,
     /// Files dropped on the window, collected until the batch is complete.
     dropped: Dropped,
@@ -714,6 +722,7 @@ impl App {
             displays: color::Displays::new(),
             on_display: None,
             cursor: PhysicalPosition::new(0.0, 0.0),
+            entered: None,
             dragging: false,
             dropped: Dropped::default(),
             hovering: false,
@@ -2409,6 +2418,17 @@ impl App {
 
     fn cursor_position(&self) -> (f32, f32) {
         (self.cursor.x as f32, self.cursor.y as f32)
+    }
+
+    /// Take a pointer that came in without a word to be where it last was,
+    /// which is the one place winit leaves unsaid.
+    fn place_pointer(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(device_id) = self.entered.take() else { return };
+        let Some(window) = self.window.as_ref().map(|window| window.id()) else {
+            return;
+        };
+        let position = self.cursor;
+        self.window_event(event_loop, window, WindowEvent::CursorMoved { device_id, position });
     }
 
     /// Tell the interface where the pointer is, in the units it lays out in.
@@ -6691,6 +6711,7 @@ impl ApplicationHandler<Event> for App {
         // batch has been delivered, so five dropped files are five, not the
         // last of five.
         self.open_dropped();
+        self.place_pointer(event_loop);
         self.watch_the_display();
         self.watch_the_other_display();
         self.keep_watch();
@@ -6916,6 +6937,12 @@ impl ApplicationHandler<Event> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if self.presentation.as_ref().is_some_and(|presentation| presentation.window.id() == id) {
             return self.presentation_event(event_loop, event);
+        }
+
+        match &event {
+            WindowEvent::CursorEntered { device_id } => self.entered = Some(*device_id),
+            WindowEvent::CursorMoved { .. } => self.entered = None,
+            _ => self.place_pointer(event_loop),
         }
 
         // The interface sees every event first, and says whether it wants one.
