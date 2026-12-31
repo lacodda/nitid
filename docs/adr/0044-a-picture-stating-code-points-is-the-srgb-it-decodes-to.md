@@ -5,7 +5,9 @@ Date: 2026-11-10
 ## Status
 
 Accepted. Supersedes the part of [ADR 0007](0007-heic-decodes-in-rust.md) that
-attaches no profile to a HEIC stating CICP code points.
+attaches no profile to a HEIC stating CICP code points. Partly superseded by
+[ADR 0059](0059-a-heic-keeps-the-colours-it-was-written-in.md): the pixels are
+no longer always sRGB, and the profile is the one the code points name.
 
 ## Context
 

@@ -52,14 +52,12 @@ pub struct Passport {
     /// What the file claims that the viewer cannot honour.
     ///
     /// `None` when there is nothing to confess. It exists for one case today:
-    /// a HEIC whose `nclx` box states wide primaries or an HDR transfer, which
-    /// `heif-oxide` resolves to sRGB before the viewer ever sees a pixel. The
-    /// colour on screen is then right for sRGB and wrong for the file, and
-    /// nothing in the numbers says so — see ADR 0007.
+    /// a HEIC whose code points name no colour space, which is shown as sRGB
+    /// for want of anything better — see `image_source::colour_caveat`.
     pub caveat: Option<String>,
     /// The code points the file states its colour with, when it uses them
     /// rather than a profile: what "this file" says, where `source` names
-    /// only the space the pixels were decoded into.
+    /// the profile made from them.
     pub codes: Option<crate::isobmff::Cicp>,
 }
 
@@ -95,7 +93,7 @@ impl Passport {
     /// What the file says about its colour, for the row that says it.
     fn stated(&self) -> String {
         match (self.codes, &self.source) {
-            (Some(codes), _) => format!("code points {} (decoded as sRGB)", codes_said(codes)),
+            (Some(codes), _) => format!("code points {}", codes_said(codes)),
             (None, Some(source)) => source.clone(),
             (None, None) => "says nothing (untagged, shown untouched)".to_string(),
         }
@@ -148,15 +146,12 @@ impl Passport {
     /// The colour path itself, before any caveat about it.
     fn described(&self) -> String {
         if let Some(codes) = self.codes {
-            let stated = format!(
-                "The file states its colour as code points {}; the decoder turns them into sRGB",
-                codes_said(codes)
-            );
+            let stated = format!("The file states its colour as code points {}", codes_said(codes));
             return if self.converting {
                 let display = self.display.as_deref().unwrap_or("the display");
                 format!("{stated}, which is converted to {display}.")
             } else {
-                format!("{stated}, which matches the display, so nothing more is converted.")
+                format!("{stated}, which matches the display, so nothing is converted.")
             };
         }
         match (&self.source, self.converting) {
@@ -804,14 +799,10 @@ fn raw_profile(bytes: &[u8]) -> Option<Vec<u8>> {
         // and the decoder reads them in the pass that produces the pixels —
         // the same arrangement as JPEG XL. See `avif::profile_from`.
         Format::Avif => None,
-        // HEIC states its colour one of two ways. With CICP codes — the usual
-        // case — the decoder resolves the colour itself and the pixels arrive
-        // as sRGB: the file carries no profile to read here, and the one the
-        // pixels get is sRGB's (`image_source::heic_pixels_profile`, ADR
-        // 0044). With an ICC profile, the decoder reads no such thing, so the
-        // profile is read here and applied on the GPU like any other format's.
-        // `image_source::decode_heic_with_colour` decides which case a file is
-        // and makes the pixels match.
+        // HEIC states its colour one of two ways. With CICP codes there is no
+        // profile to read here, and the one the pixels get is made from the
+        // codes; an ICC profile is read here. Which it is, and pixels to match,
+        // is `image_source::heic_as_coded`'s to say.
         Format::Heic => heic_profile(bytes),
         // SVG states colours as sRGB values in the markup itself; there is no
         // profile to read, and none to attach.
@@ -825,17 +816,13 @@ fn raw_profile(bytes: &[u8]) -> Option<Vec<u8>> {
 /// Extract the ICC profile a HEIC embeds, if it has one rather than CICP
 /// codes.
 ///
-/// The `colr` box holds either, never both in a way that matters here: a file
-/// stating CICP has had its colour resolved by the decoder already.
+/// A file may carry both, in two boxes; the profile is then the fuller answer.
 fn heic_profile(bytes: &[u8]) -> Option<Vec<u8>> {
-    let colour = crate::isobmff::colour_box(bytes)?;
-    if !colour.is_icc {
-        return None;
-    }
-
+    let described = crate::isobmff::colour_boxes(bytes).into_iter().find(|described| described.is_icc)?;
     // The kind tag, then the profile itself, to the end of the box.
-    let body = crate::isobmff::find_box(bytes, b"colr")?;
-    body.get(4..).map(<[u8]>::to_vec)
+    bytes
+        .get(described.kind_offset + 4..described.kind_offset + described.length)
+        .map(<[u8]>::to_vec)
 }
 
 /// Pull an `iCCP` chunk out of a PNG.
@@ -1171,7 +1158,7 @@ mod tests {
                 hdr: false,
             });
             assert!(
-                markdown.contains("| This file | code points 1/13/6: BT.709 primaries, sRGB curve (decoded as sRGB) |"),
+                markdown.contains("| This file | code points 1/13/6: BT.709 primaries, sRGB curve |"),
                 "{markdown}"
             );
             assert!(!markdown.contains("untagged"), "{markdown}");

@@ -94,8 +94,8 @@ calibrated monitor's or a camera's. *Transfer* names the curve by how it
 behaves, so an sRGB curve stored as a table and one stored as five numbers
 both read *sRGB curve*. A file with no profile says so: it is shown exactly as
 stored, as every browser shows it. A HEIC that states its colour as code
-points instead of a profile says which, as *Codes* - `1/13/6: BT.709
-primaries, sRGB curve` - and its decoder turns them into sRGB.
+points instead of a profile says which, as *Codes* - `12/13/6: Display P3
+primaries, sRGB curve`.
 
 ### `--json`
 

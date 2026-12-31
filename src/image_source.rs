@@ -283,8 +283,7 @@ pub struct LoadedImage {
     /// that way rather than with a profile (`stated_codes`).
     ///
     /// What the passport and `nitid info` say about the file: `profile` above
-    /// describes the pixels as decoded, which for a HEIC is sRGB whatever the
-    /// codes said.
+    /// is made from them, and describes the pixels.
     pub codes: Option<crate::isobmff::Cicp>,
 }
 
@@ -554,7 +553,11 @@ fn decode_heic_thumbnail(bytes: &[u8]) -> Option<LoadedImage> {
         _ => identifier.copy_from_slice(&thumbnail.to_be_bytes()),
     }
 
-    let image = decode_heic(&rewritten).ok()?;
+    // The thumbnail's own colour, where it states one, or the picture's: the
+    // quick frame and the picture replacing it must be the same colour.
+    let (coded, profile) = heic_as_coded(&rewritten);
+    let image = decode_heic(&coded).ok()?;
+    let profile = profile.or_else(|| heic_as_coded(bytes).1);
 
     Some(LoadedImage {
         image,
@@ -569,9 +572,7 @@ fn decode_heic_thumbnail(bytes: &[u8]) -> Option<LoadedImage> {
         fidelity: Fidelity::Thumbnail,
         // Only reached through the HEIC branch above.
         format: Format::Heic,
-        // The profile of the full decode, so the quick frame and the picture
-        // replacing it are the same colour (ADR 0044).
-        profile: heic_pixels_profile(bytes),
+        profile,
         vector: None,
         animation: None,
     })
@@ -674,116 +675,157 @@ fn decode_webp(bytes: &[u8]) -> Result<DecodedImage> {
     })
 }
 
-/// Decode a JPEG XL, returning the pixels together with the profile the file
-/// carries.
-///
 /// Decode a HEIC, and say what colour its pixels are in.
 ///
-/// Nearly every HEIC describes its colour with CICP code points in a `colr`
-/// box, and `heif-oxide` reads those: a Display P3 photograph is converted to
-/// sRGB on the way out, which is the limitation ADR 0007 records.
+/// A HEIC states its colour in a `colr` box, one of two ways, and the decoder
+/// is right about neither by itself.
 ///
-/// A file that carries an **ICC profile instead** is a different matter, and
-/// a worse one. The decoder notices the profile but does not read it, so it
-/// falls back to a default set of matrix coefficients — and that default is
+/// **An ICC profile.** The decoder notices the profile but does not read it, so
+/// it falls back to a default set of matrix coefficients — and that default is
 /// wrong often enough to be visible: a flat green that libheif reads as
 /// (10, 200, 90) comes back as (0, 185, 85).
 ///
 /// So for such a file the `colr` box is rewritten, in a copy, to state the
 /// coefficients the pixels were actually coded with. The decoder then produces
 /// the same pixels libheif does, and the ICC profile is handed on to the
-/// shader — which is how every other format in the viewer is treated, and
-/// better than what the CICP path manages.
+/// shader — which is how every other format in the viewer is treated.
+///
+/// **Code points.** The decoder reads these, and turns what it can of them into
+/// sRGB by itself: Display P3 and BT.2020 primaries are converted, and clipped
+/// where sRGB does not reach. A photograph then loses the very colours a
+/// wide-gamut display is there to show, and one in PQ is converted as though
+/// its curve were sRGB's. So the primaries are rewritten as BT.709's, which
+/// the decoder leaves alone, and the numbers it hands over are the file's own;
+/// the profile made from the code points goes with them (ADR 0059).
+///
+/// A file that states nothing at all is left to the decoder, and untagged.
+fn decode_heic_with_colour(bytes: &[u8]) -> Result<(DecodedImage, Option<ColorProfile>)> {
+    let (coded, profile) = heic_as_coded(bytes);
+    Ok((decode_heic(&coded)?, profile))
+}
+
+/// The file as the decoder is to read it, and the profile of the pixels it
+/// will hand over.
+fn heic_as_coded(bytes: &[u8]) -> (std::borrow::Cow<'_, [u8]>, Option<ColorProfile>) {
+    use std::borrow::Cow;
+
+    let said = heic_colour(bytes);
+    let untouched = Cow::Borrowed(bytes);
+    let boxes = crate::isobmff::colour_boxes(bytes);
+
+    let mut rewritten = Vec::new();
+    let profile = if said.icc_present {
+        rewritten.extend_from_slice(bytes);
+        if said.nclx.is_none() {
+            // `colr` is a kind tag followed by its payload. An ICC box is far
+            // larger than the seven bytes an `nclx` one needs, so the codes are
+            // written over the front of the profile and the rest of the box is
+            // left as it lies — the decoder reads the codes and stops.
+            for icc in boxes.iter().filter(|described| described.is_icc && described.length >= 11) {
+                let body = &mut rewritten[icc.kind_offset..icc.kind_offset + 11];
+                body[..4].copy_from_slice(b"nclx");
+                // The primaries are written below, and the sRGB transfer is
+                // what the decoder assumes of anything. The matrix is what
+                // actually matters here: BT.601 is what these files are coded
+                // with, and assuming BT.709 is the error being corrected.
+                body[6..8].copy_from_slice(&13u16.to_be_bytes());
+                body[8..10].copy_from_slice(&6u16.to_be_bytes());
+                // Full range, as a still image is.
+                body[10] = 0x80;
+            }
+        }
+        color::profile_from(bytes)
+    } else if let Some(stated) = said.nclx {
+        let codes = codes_of(&stated);
+        if codes.is_srgb() {
+            return (untouched, Some(ColorProfile::new_srgb()));
+        }
+        let Some(profile) = heic_codes_profile(&stated) else {
+            // Codes nobody has a colour space for. The decoder reads them as
+            // sRGB, and `colour_caveat` says so.
+            return (untouched, Some(ColorProfile::new_srgb()));
+        };
+        rewritten.extend_from_slice(bytes);
+        Some(profile)
+    } else {
+        return (untouched, None);
+    };
+
+    // BT.709 primaries wherever others are stated, so that nothing is
+    // converted on the way: the profile describes the pixels instead.
+    for described in boxes
+        .iter()
+        .filter(|described| described.length >= 11 && (described.cicp.is_some() || said.nclx.is_none()))
+    {
+        rewritten[described.kind_offset + 4..described.kind_offset + 6].copy_from_slice(&1u16.to_be_bytes());
+    }
+    (Cow::Owned(rewritten), profile)
+}
+
+/// What a HEIC says of the colour of the picture in it — of that picture, and
+/// not of its depth map or its thumbnail, which may say something else.
+fn heic_colour(bytes: &[u8]) -> heif_oxide::ColorInfo {
+    heif_oxide::read_metadata(bytes).map(|metadata| metadata.color).unwrap_or_default()
+}
+
+fn codes_of(stated: &heif_oxide::Nclx) -> crate::isobmff::Cicp {
+    crate::isobmff::Cicp {
+        primaries: stated.primaries,
+        transfer: stated.transfer,
+        matrix: stated.matrix,
+    }
+}
+
+/// The profile the code points of a HEIC come to, if they name a colour space.
+///
+/// One of the pair left unspecified is taken for sRGB's own, as it is when both
+/// are: a photograph in Display P3 whose curve nobody wrote down is still in
+/// Display P3.
+fn heic_codes_profile(stated: &heif_oxide::Nclx) -> Option<ColorProfile> {
+    let or = |code: u16, unsaid: u8| if matches!(code, 0 | 2) { Some(unsaid) } else { u8::try_from(code).ok() };
+    crate::avif::profile_of_codes(
+        or(stated.primaries, 1)?,
+        or(stated.transfer, 13)?,
+        u8::try_from(stated.matrix).ok()?,
+        stated.full_range,
+    )
+}
+
 /// What a file states about its colour that the viewer does not honour.
 ///
-/// One case today, and it is a real one: a HEIC that describes itself with
-/// CICP codes for wide primaries or an HDR transfer. `heif-oxide` resolves
-/// those to sRGB inside the decoder and hands over pixels with nothing said
-/// about them (ADR 0007), so the picture on screen is right for sRGB and wrong
-/// for the file — and no profile, no histogram and no eyedropper reading can
-/// reveal it, because every one of them is looking at the resolved numbers.
-///
-/// Saying so is all the viewer can do about it until the decoder grows the
-/// ability to keep them. Saying nothing would be worse: a colour that is
-/// quietly wrong is the one kind of wrong a person cannot find.
+/// One case: a HEIC whose code points name no colour space anyone has defined.
+/// Its numbers are shown as sRGB, and no profile, no histogram and no eyedropper
+/// reading can reveal that this is a guess. Saying nothing would be worse than
+/// saying so: a colour that is quietly wrong is the one kind of wrong a person
+/// cannot find.
 pub fn colour_caveat(bytes: &[u8], format: Format) -> Option<String> {
     if format != Format::Heic {
         return None;
     }
-    let colour = crate::isobmff::colour_box(bytes)?;
-    let cicp = colour.cicp?;
-    if cicp.is_srgb() {
+    let said = heic_colour(bytes);
+    let stated = said.nclx.filter(|_| !said.icc_present)?;
+    let codes = codes_of(&stated);
+    if codes.is_srgb() || heic_codes_profile(&stated).is_some() {
         return None;
     }
 
     Some(format!(
-        "The file states colour codes {}/{}/{} that the HEIC decoder resolves to sRGB, so the colour may differ from the original.",
-        cicp.primaries, cicp.transfer, cicp.matrix
+        "The file states colour codes {}/{}/{}, which name no colour space nitid knows. Its colour is shown as sRGB and may differ from the original.",
+        codes.primaries, codes.transfer, codes.matrix
     ))
 }
 
 /// The code points a file states its colour with, where it states them that
 /// way: a HEIC's `nclx` box.
 ///
-/// Kept beside the profile rather than folded into it. The profile says what
-/// the pixels the viewer holds are; this says what the file claimed, and for a
-/// HEIC the two differ — the decoder resolves every code it reads to sRGB.
+/// Kept beside the profile: the profile is made from them and says what the
+/// pixels are; this is what the file wrote.
 pub fn stated_codes(bytes: &[u8], format: Format) -> Option<crate::isobmff::Cicp> {
     if format != Format::Heic {
         return None;
     }
-    crate::isobmff::colour_box(bytes)?.cicp
-}
-
-/// The profile of the pixels the HEIC decoder delivers for this file.
-///
-/// - **ICC profile in the file:** that profile. The decoder reads no profile,
-///   so the pixels are the file's own numbers (`decode_heic_with_colour`
-///   keeps it from guessing at them).
-/// - **Code points:** sRGB, because that is what the decoder resolves every
-///   code to (ADR 0007). Said rather than left untagged: an untagged picture
-///   is shown untouched (ADR 0005), and on a wide-gamut display sRGB numbers
-///   shown untouched are oversaturated — up to v0.42 every such HEIC was
-///   (ADR 0044).
-/// - **Nothing stated:** nothing, as for any untagged file.
-fn heic_pixels_profile(bytes: &[u8]) -> Option<ColorProfile> {
-    let colour = crate::isobmff::colour_box(bytes)?;
-    match (colour.is_icc, colour.cicp) {
-        (true, _) => color::profile_from(bytes),
-        (false, Some(_)) => Some(ColorProfile::new_srgb()),
-        (false, None) => None,
-    }
-}
-
-fn decode_heic_with_colour(bytes: &[u8]) -> Result<(DecodedImage, Option<ColorProfile>)> {
-    let Some(colour) = crate::isobmff::colour_box(bytes).filter(|colour| colour.is_icc) else {
-        // The ordinary case: the file states CICP codes, the decoder reads
-        // them and resolves the colour to sRGB itself.
-        return Ok((decode_heic(bytes)?, heic_pixels_profile(bytes)));
-    };
-
-    let mut rewritten = bytes.to_vec();
-    // `colr` is a kind tag followed by its payload. An ICC box is far larger
-    // than the seven bytes an `nclx` one needs, so the codes are written over
-    // the front of the profile and the rest of the box is left as it lies —
-    // the decoder reads the codes and stops.
-    let Some(body) = rewritten.get_mut(colour.kind_offset..colour.kind_offset + 11) else {
-        return Ok((decode_heic(bytes)?, heic_pixels_profile(bytes)));
-    };
-
-    body[..4].copy_from_slice(b"nclx");
-    // BT.709 primaries and the sRGB transfer, so the decoder does not convert
-    // the primaries at all — the profile below describes them instead. The
-    // matrix is what actually matters here: BT.601 is what these files are
-    // coded with, and assuming BT.709 is the error being corrected.
-    body[4..6].copy_from_slice(&1u16.to_be_bytes());
-    body[6..8].copy_from_slice(&13u16.to_be_bytes());
-    body[8..10].copy_from_slice(&6u16.to_be_bytes());
-    // Full range, as a still image is.
-    body[10] = 0x80;
-
-    let image = decode_heic(&rewritten)?;
-    Ok((image, heic_pixels_profile(bytes)))
+    let said = heic_colour(bytes);
+    said.nclx.filter(|_| !said.icc_present).as_ref().map(codes_of)
 }
 
 /// Decode a HEIC — the format a modern iPhone photographs in.
@@ -792,13 +834,8 @@ fn decode_heic_with_colour(bytes: &[u8]) -> Result<(DecodedImage, Option<ColorPr
 /// not go through the sandbox built in v0.6.0: there is no C library here to
 /// confine. See `docs/adr/0007-heic-decodes-in-rust.md`.
 ///
-/// The decoder delivers sRGB. A photograph tagged Display P3 has therefore
-/// already been converted to sRGB by the time it arrives, and the profile
-/// attached to it is sRGB's (`heic_pixels_profile`): the shader then takes it
-/// from sRGB to the display like any other sRGB picture. That costs a
-/// wide-gamut photograph the part of the display's gamut sRGB cannot reach,
-/// and it is the one place in the viewer where colour is resolved on the way
-/// in — recorded as a limitation, not left to be discovered.
+/// The decoder resolves some colour by itself; `heic_as_coded` prepares the
+/// file so that it does not, and says what the pixels are.
 fn decode_heic(bytes: &[u8]) -> Result<DecodedImage> {
     // The container is parsed by the same crate that decodes the pixels, so a
     // file that opens elsewhere and not here fails as one error rather than
@@ -843,6 +880,9 @@ fn rgb16_to_rgba_bytes(samples: &[u16], has_alpha: bool) -> Vec<u8> {
     out
 }
 
+/// Decode a JPEG XL, returning the pixels together with the profile the file
+/// carries.
+///
 /// The two come back together because `jxl-oxide` reaches both in the same
 /// pass: asking for the profile separately would mean parsing the codestream a
 /// second time, and JXL is not a format where that is cheap.
@@ -1358,12 +1398,10 @@ mod tests {
         );
     }
 
-    /// A HEIC stating CICP codes is the ordinary case and its bytes are not
-    /// touched: the decoder resolves its colour from the codes, and what it
-    /// resolves to is sRGB — the profile the pixels then carry, and none of
-    /// the file's own (ADR 0044).
+    /// A HEIC stating sRGB's own codes is left to the decoder as it is: there
+    /// is nothing in it to keep the decoder from converting.
     #[test]
-    fn a_cicp_tagged_heic_is_still_left_to_the_decoder() {
+    fn an_srgb_heic_is_left_to_the_decoder() {
         let bytes = from_base64(HEIC_GRADIENT);
         let loaded = decode(&bytes).unwrap();
         assert_eq!(
@@ -1377,6 +1415,102 @@ mod tests {
             crate::color::ColorTransform::for_image(Some(&profile), &srgb).is_identity,
             "the pixels are called something other than the sRGB the decoder delivers"
         );
+    }
+
+    /// A flat red past what sRGB can show, 64x48 with a 32-pixel thumbnail, as
+    /// libheif writes one stating Display P3 by code points (12/13/6). libheif
+    /// itself reads it back as (251, 40, 31).
+    const HEIC_WIDE: &str = concat!(
+        "AAAAHGZ0eXBoZWljAAAAAG1pZjFoZWljbWlhZgAAAmJtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAADRp",
+        "bG9jAAAAAERAAAIAAQAAAAAChgABAAAAAAAAAB8AAgAAAAACpQABAAAAAAAAADcAAAA4aWluZgAAAAAAAgAAABVpbmZlAgAAAAABAABo",
+        "dmMxAAAAABVpbmZlAgAAAAACAABodmMxAAAAAA5waXRtAAAAAAABAAABoWlwcnAAAAF6aXBjbwAAAHZodmNDAQNwAAAAAAAAAAAAHvAA",
+        "/P34+AAADwNgAAEAGEABDAH//wNwAAADAJAAAAMAAAMAHroCQGEAAQAqQgEBA3AAAAMAkAAAAwAAAwAeoCCBBZbq5Ka5uGBoMCAAAAMD",
+        "IAAAAwAhYgABAAZEAcFzwIkAAAATY29scm5jbHgADAANAAaAAAAAFGlzcGUAAAAAAAAAQAAAAEAAAAAoY2xhcAAAAEAAAAABAAAAMAAA",
+        "AAEAAAAAAAAAAv////AAAAACAAAAEHBpeGkAAAAAAwgICAAAAHVodmNDAQNwAAAAAAAAAAAAHvAA/P34+AAADwNgAAEAGEABDAH//wNw",
+        "AAADAJAAAAMAAAMAHroCQGEAAQApQgEBA3AAAAMAkAAAAwAAAwAeoCCBBZbqrprm4CGgwIAAAAyAAAADAIRiAAEABkQBwXPBiQAAAChj",
+        "bGFwAAAAIAAAAAEAAAAYAAAAAf///+AAAAAC////2AAAAAIAAAAfaXBtYQAAAAAAAAACAAEFgQIDBYQAAgSGAwWHAAAAGmlyZWYAAAAA",
+        "AAAADnRobWIAAgABAAEAAABebWRhdAAAABsoAa8GOIkufC/tQT///r1/2X9+3azNTCc4z8AAAAAzKAGvBjIWhzSJIPC/acf//9df9l+/",
+        "WIs1snrhH6Bjx+S3kJGe9F97GFLlPHQg9JxTuc2A",
+    );
+
+    /// The same file stating other codes: the box holds them as they are, so
+    /// the pixels are coded the same whatever it says.
+    fn heic_stating(primaries: u16, transfer: u16) -> Vec<u8> {
+        let mut bytes = from_base64(HEIC_WIDE);
+        let stated = crate::isobmff::colour_boxes(&bytes);
+        let [stated] = stated.as_slice() else {
+            panic!("the fixture has one colour box");
+        };
+        let at = stated.kind_offset + 4;
+        bytes[at..at + 2].copy_from_slice(&primaries.to_be_bytes());
+        bytes[at + 2..at + 4].copy_from_slice(&transfer.to_be_bytes());
+        bytes
+    }
+
+    fn is_the_fixture_red(image: &DecodedImage) -> bool {
+        image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel.iter().zip([251u8, 40, 31, 255]).all(|(channel, wanted)| channel.abs_diff(wanted) <= 3))
+    }
+
+    /// A photograph in Display P3 keeps the colours sRGB has no numbers for:
+    /// what reaches the shader is what the camera wrote, with the profile that
+    /// says so. The decoder left to itself turns this red into sRGB and clips
+    /// it. The quick frame is the same colour as the picture replacing it.
+    #[test]
+    fn a_wide_heic_keeps_its_own_numbers() {
+        let bytes = from_base64(HEIC_WIDE);
+        assert!(
+            !is_the_fixture_red(&decode_heic(&bytes).unwrap()),
+            "the decoder no longer converts by itself, and none of this is needed"
+        );
+
+        let thumbnail = decode_thumbnail(&bytes).expect("the thumbnail was not found");
+        assert!(thumbnail.image.width < 64, "the picture came back in the thumbnail's place");
+        for loaded in [decode(&bytes).unwrap(), thumbnail] {
+            assert!(is_the_fixture_red(&loaded.image), "{:?}: {:?}", loaded.fidelity, &loaded.image.pixels[..4]);
+            let profile = loaded.profile.as_ref().expect("a stated colour came back untagged");
+            let to = |display| crate::color::ColorTransform::for_image(Some(profile), &display);
+            assert!(to(ColorProfile::new_display_p3()).is_identity, "Display P3 is converted on a Display P3 screen");
+            assert!(!to(ColorProfile::new_srgb()).is_identity, "Display P3 goes to an sRGB screen as it is");
+            assert_eq!(loaded.codes.map(|codes| (codes.primaries, codes.transfer, codes.matrix)), Some((12, 13, 6)));
+            assert_eq!(loaded.caveat, None);
+        }
+    }
+
+    /// A photograph in PQ, as cameras write HDR, is handed on as PQ. Up to
+    /// v0.50 its BT.2020 primaries were converted as though its curve were
+    /// sRGB's, which is no colour anybody meant.
+    #[test]
+    fn a_heic_in_pq_stays_in_pq() {
+        let loaded = decode(&heic_stating(9, 16)).unwrap();
+        assert!(is_the_fixture_red(&loaded.image), "the numbers were converted: {:?}", &loaded.image.pixels[..4]);
+        let stated = loaded.profile.and_then(|profile| profile.cicp).expect("the profile remembers no codes");
+        assert_eq!(stated.transfer_characteristics, moxcms::TransferCharacteristics::Smpte2084);
+        assert_eq!(loaded.caveat, None);
+    }
+
+    /// Half of a statement is a statement: primaries with no curve beside them
+    /// are still those primaries.
+    #[test]
+    fn a_heic_that_names_only_its_primaries_is_believed() {
+        let loaded = decode(&heic_stating(12, 2)).unwrap();
+        assert!(is_the_fixture_red(&loaded.image));
+        let to_wide = crate::color::ColorTransform::for_image(loaded.profile.as_ref(), &ColorProfile::new_display_p3());
+        assert!(to_wide.is_identity, "Display P3 with no curve stated is not Display P3");
+    }
+
+    /// Codes that name no colour space are shown as sRGB, and said to be.
+    #[test]
+    fn a_heic_nobody_can_place_is_shown_as_srgb_and_says_so() {
+        let loaded = decode(&heic_stating(200, 13)).unwrap();
+        let to_srgb = crate::color::ColorTransform::for_image(loaded.profile.as_ref(), &ColorProfile::new_srgb());
+        assert!(to_srgb.is_identity);
+        let caveat = loaded.caveat.expect("a guess was made and nothing said");
+        assert!(caveat.contains("200/13/6") && caveat.contains("as sRGB"), "{caveat}");
     }
 
     /// A 64x48 gradient with a 16-pixel thumbnail beside it, as libheif writes
@@ -1523,13 +1657,10 @@ mod tests {
     /// A HEIC's pixels carry the profile of what they are, which depends on
     /// how the file describes itself.
     ///
-    /// With CICP codes the decoder resolves the colour and the pixels arrive
-    /// as sRGB — so they are sRGB, said as such, and the shader takes them to
-    /// the display (ADR 0044). Up to v0.42 nothing was attached, which showed
-    /// them untouched, as an untagged file is: oversaturated on a wide-gamut
-    /// display. The codes themselves are kept for what the file is said to
-    /// state. With an ICC profile the decoder resolves nothing, so the profile
-    /// is carried through to the shader instead.
+    /// With code points, the profile made from them, and the shader takes the
+    /// pixels to the display (ADR 0044, 0059). Up to v0.42 nothing was attached,
+    /// which showed them untouched, as an untagged file is: oversaturated on a
+    /// wide-gamut display. With an ICC profile, that profile.
     ///
     /// Both halves are asserted here: the first alone would pass for a build
     /// that attached sRGB to everything.

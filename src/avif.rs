@@ -339,15 +339,21 @@ fn orientation_from(bytes: &[u8]) -> Option<Orientation> {
 /// answers distinguishes "converted" from "left alone", so this decides for
 /// itself what it is willing to claim.
 fn profile_from(frame: &Frame) -> Option<ColorProfile> {
-    if !describes_a_colour_space(frame.primaries, frame.transfer) {
+    profile_of_codes(frame.primaries, frame.transfer, frame.matrix, frame.full_range)
+}
+
+/// The profile of pixels whose colour is stated as CICP code points, for AVIF
+/// and HEIC alike. `None` when the points name no colour space.
+pub fn profile_of_codes(primaries: u8, transfer: u8, matrix: u8, full_range: bool) -> Option<ColorProfile> {
+    if !describes_a_colour_space(primaries, transfer) {
         return None;
     }
 
     let cicp = CicpProfile {
-        color_primaries: frame.primaries.try_into().ok()?,
-        transfer_characteristics: frame.transfer.try_into().ok()?,
-        matrix_coefficients: frame.matrix.try_into().ok()?,
-        full_range: frame.full_range,
+        color_primaries: primaries.try_into().ok()?,
+        transfer_characteristics: transfer.try_into().ok()?,
+        matrix_coefficients: matrix.try_into().ok()?,
+        full_range,
     };
 
     // Built on top of sRGB so the tags a profile needs are all present; the

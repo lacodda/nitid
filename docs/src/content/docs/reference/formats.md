@@ -12,7 +12,7 @@ code execution.
 | PNG | `.png` | yes |
 | WebP | `.webp` | yes |
 | JPEG XL | `.jxl` | yes |
-| HEIC | `.heic` `.heif` `.hif` | yes when embedded; code points converted at decode |
+| HEIC | `.heic` `.heif` `.hif` | yes, profile or code points |
 | AVIF | `.avif` | yes, from the bitstream |
 | SVG | `.svg` | drawn in sRGB |
 | GIF | `.gif` | sRGB by definition |
@@ -39,16 +39,13 @@ that first while the full picture decodes behind it. A 10- or 12-bit HEIC
 keeps its depth: the decoder hands over sixteen-bit samples and they reach the
 texture that wide. So does a sixteen-bit PNG or TIFF.
 
-One limitation remains, and only for some files. A HEIC states its colour
-either as a set of standard code points or as an embedded ICC profile. With a
-profile, nitid reads it and applies it on the GPU like every other format.
-With code points — the more common case — the decoder resolves the colour
-itself before nitid sees the pixels, so a photograph tagged Display P3 is
-shown inside sRGB rather than across a wide-gamut display's full range. Those
-pixels are sRGB, and nitid treats them as sRGB: converted to the display's own
-profile on the GPU, like an sRGB JPEG. See
-[ADR 0007](https://github.com/lacodda/nitid/blob/main/docs/adr/0007-heic-decodes-in-rust.md)
-and [ADR 0044](https://github.com/lacodda/nitid/blob/main/docs/adr/0044-a-picture-stating-code-points-is-the-srgb-it-decodes-to.md).
+A HEIC states its colour either as an embedded ICC profile or as a set of
+standard code points, and nitid reads both. A photograph tagged Display P3 is
+shown across a wide-gamut display's full range, whichever way it says so, and
+one in HDR (the PQ curve, as some cameras write) is shown as an HDR AVIF is.
+Code points that name no colour space are shown as sRGB, and the colour passport
+says that this was a guess. See
+[ADR 0059](https://github.com/lacodda/nitid/blob/main/docs/adr/0059-a-heic-keeps-the-colours-it-was-written-in.md).
 
 AVIF decodes through `rav1d` — dav1d translated to Rust by the ISRG — with the
 container read separately. It gets the full colour treatment: the file's

@@ -67,12 +67,10 @@ what is being done between them — including anything the viewer could not
 honour. The display is the one the window is on now, by the name of the
 profile Windows assigned to it; on a screen in HDR it is scRGB, which Windows
 carries onto the panel itself. A HEIC that states its colour as code points rather than a profile is
-named by them — `1/13/6: BT.709 primaries, sRGB curve` — not called silent.
-The decoder turns any such file into sRGB before a pixel reaches the viewer;
-one that describes itself with wide primaries or an HDR transfer is therefore
-right for sRGB and wrong for the file, and the passport says so, and so does
-the save box, because a colour that is quietly wrong is the one kind of wrong
-nobody can find by looking. Colour management is invisible when it works
+named by them — `12/13/6: Display P3 primaries, sRGB curve` — not called silent.
+Code points that name no colour space are shown as sRGB, and the passport says
+so, and so does the save box, because a colour that is quietly wrong is the one
+kind of wrong nobody can find by looking. Colour management is invisible when it works
 and inexplicable when it does not — a photograph that looks wrong here and
 right elsewhere is a question nobody can answer by looking harder at it.
 

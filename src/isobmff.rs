@@ -164,6 +164,8 @@ fn read_id(bytes: &[u8], at: usize, width: usize) -> Option<u32> {
 pub struct ColourBox {
     /// Offset of the four-byte kind tag from the start of the file.
     pub kind_offset: usize,
+    /// How many bytes there are from the tag to the end of the box.
+    pub length: usize,
     /// `true` when the box carries an ICC profile rather than CICP codes.
     pub is_icc: bool,
     /// The three CICP code points, when the box states them rather than an ICC
@@ -199,13 +201,37 @@ impl Cicp {
     }
 }
 
-/// Locate the colour description box.
+/// Every colour description among the properties the file's items share.
 ///
-/// `colr` says what the pixels mean, in one of two ways: `nclx`, which is
-/// three CICP code points, or `prof`, which is an embedded ICC profile.
-pub fn colour_box(bytes: &[u8]) -> Option<ColourBox> {
-    let body = find_box(bytes, b"colr")?;
-    let start = body.as_ptr() as usize - bytes.as_ptr() as usize;
+/// One picture may have several: a profile and code points side by side, or
+/// one box for the picture and another for its depth map or gain map.
+pub fn colour_boxes(bytes: &[u8]) -> Vec<ColourBox> {
+    let Some(properties) = find_box(bytes, b"ipco") else {
+        return Vec::new();
+    };
+    let start = properties.as_ptr() as usize - bytes.as_ptr() as usize;
+    let mut boxes = Vec::new();
+    let mut offset = 0;
+    while let Some(header) = properties.get(offset..offset + 8) {
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let Some(body) = (length >= 8).then(|| properties.get(offset + 8..offset + length)).flatten() else {
+            break;
+        };
+        if &header[4..] == b"colr"
+            && let Some(described) = describe_colour(body, start + offset + 8)
+        {
+            boxes.push(described);
+        }
+        offset += length;
+    }
+    boxes
+}
+
+/// Read the body of a `colr` box that begins `start` bytes into the file.
+///
+/// It says what the pixels mean, in one of two ways: `nclx`, which is three
+/// CICP code points, or `prof`, which is an embedded ICC profile.
+fn describe_colour(body: &[u8], start: usize) -> Option<ColourBox> {
     let kind = body.get(..4)?;
 
     let is_icc = kind == b"prof" || kind == b"rICC";
@@ -223,6 +249,7 @@ pub fn colour_box(bytes: &[u8]) -> Option<ColourBox> {
 
     Some(ColourBox {
         kind_offset: start,
+        length: body.len(),
         is_icc,
         cicp,
     })
@@ -245,6 +272,35 @@ mod tests {
         let mut inner = vec![version, 0, 0, 0];
         inner.extend_from_slice(body);
         boxed(name, &inner)
+    }
+
+    /// The one colour box among the properties `boxes` are.
+    fn colour_box(boxes: &[u8]) -> Option<ColourBox> {
+        let mut found = colour_boxes(&boxed(b"ipco", boxes));
+        assert!(found.len() <= 1);
+        found.pop()
+    }
+
+    /// A file may state its colour twice, and each statement is found where it
+    /// lies, whatever other properties are between them.
+    #[test]
+    fn every_colour_box_is_found_where_it_lies() {
+        let mut icc = b"prof".to_vec();
+        icc.extend_from_slice(b"a profile, in full");
+        let properties = [boxed(b"ispe", &[0; 12]), boxed(b"colr", &icc), boxed(b"pixi", &[0; 5]), nclx(12, 13, 6)].concat();
+        let file = [boxed(b"ftyp", b"heic"), boxed(b"iprp", &boxed(b"ipco", &properties))].concat();
+
+        let found = colour_boxes(&file);
+        assert_eq!(found.iter().map(|described| described.is_icc).collect::<Vec<_>>(), [true, false]);
+        for described in &found {
+            let tag: &[u8] = if described.is_icc { b"prof" } else { b"nclx" };
+            assert_eq!(&file[described.kind_offset..described.kind_offset + 4], tag);
+        }
+        assert_eq!(&file[found[0].kind_offset + 4..found[0].kind_offset + found[0].length], b"a profile, in full");
+        assert_eq!(found[1].cicp.map(|codes| codes.primaries), Some(12));
+
+        // Cut off in the middle of the last one: what is whole is still found.
+        assert_eq!(colour_boxes(&boxed(b"ipco", &properties[..properties.len() - 3])).len(), 1);
     }
 
     /// An `nclx` colour box, as a real file states one: the tag, three
@@ -399,15 +455,15 @@ mod tests {
     fn tells_an_icc_colour_box_from_a_cicp_one() {
         let mut icc = b"prof".to_vec();
         icc.extend_from_slice(&[0; 32]);
-        let meta = full_boxed(b"meta", 0, &boxed(b"colr", &icc));
-        let found = colour_box(&meta).expect("a colr box");
+        let meta = full_boxed(b"meta", 0, &boxed(b"ipco", &boxed(b"colr", &icc)));
+        let found = colour_boxes(&meta).pop().expect("a colr box");
         assert!(found.is_icc);
         assert_eq!(&meta[found.kind_offset..found.kind_offset + 4], b"prof");
 
         let mut nclx = b"nclx".to_vec();
         nclx.extend_from_slice(&[0, 1, 0, 13, 0, 6, 0x80]);
-        let meta = full_boxed(b"meta", 0, &boxed(b"colr", &nclx));
-        let found = colour_box(&meta).expect("a colr box");
+        let meta = full_boxed(b"meta", 0, &boxed(b"ipco", &boxed(b"colr", &nclx)));
+        let found = colour_boxes(&meta).pop().expect("a colr box");
         assert!(!found.is_icc);
     }
 
