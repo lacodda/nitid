@@ -652,8 +652,8 @@ mod tests {
     #[test]
     fn the_file_under_the_keyboard_is_looked_at_first() {
         let [a, b, c] = ["a", "b", "c"].map(PathBuf::from);
-        assert_eq!(with_first(b.clone(), vec![]), [b.clone()]);
-        assert_eq!(with_first(b.clone(), vec![b.clone()]), [b.clone()]);
+        assert_eq!(with_first(b.clone(), vec![]), vec![b.clone()]);
+        assert_eq!(with_first(b.clone(), vec![b.clone()]), vec![b.clone()]);
         let several = [b.clone(), a.clone(), c.clone()];
         assert_eq!(with_first(b.clone(), vec![a.clone(), b.clone(), c.clone()]), several);
         assert_eq!(with_first(b, vec![a, c]), several);
