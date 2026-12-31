@@ -57,9 +57,6 @@ const TOOLBAR_REVEAL: f32 = 64.0;
 /// pointer moving onto a button must not be the thing that hides it.
 const TOOLBAR_HEIGHT: f32 = 40.0;
 
-/// How far above the bottom of the window the crop bar sits.
-const CROP_BAR_HEIGHT: f32 = 78.0;
-
 /// How tall the status line is, and the strip over it that names two pictures
 /// being compared.
 pub const STATUS_HEIGHT: f32 = 32.0;
@@ -2819,8 +2816,15 @@ fn histogram_panel(ui: &mut egui::Ui, status: &Status) {
     // whole window, which is how the first attempt drew the panel through the
     // status line.
     let free = ui.available_rect_before_wrap();
+    // The crop bar has the same corner, and the tones are worth seeing while
+    // a crop is framed: they go above it.
+    let crop_bar = status
+        .crop
+        .as_ref()
+        .and_then(|_| ui.ctx().memory(|memory| memory.area_rect(egui::Id::unique("crop-bar"))))
+        .map_or(0.0, |bar| bar.height() + 12.0);
     area("histogram")
-        .fixed_pos(egui::pos2(free.left() + 12.0, free.bottom() - HISTOGRAM_PANEL_HEIGHT - 12.0))
+        .fixed_pos(egui::pos2(free.left() + 12.0, free.bottom() - HISTOGRAM_PANEL_HEIGHT - 12.0 - crop_bar))
         .interactable(false)
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
@@ -4866,8 +4870,12 @@ fn crop_overlay(ui: &mut egui::Ui, crop: &CropView) -> Option<CropAction> {
     });
 
     let mut action = None;
+    // Held by its bottom, over what the status line has left: the bar has one
+    // line under its buttons or two, and an offset from the window's edge
+    // guessed for the first case had it standing on the status line in both.
     area("crop-bar")
-        .fixed_pos(egui::pos2(screen.left() + 12.0, screen.bottom() - CROP_BAR_HEIGHT))
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(ui.available_rect_before_wrap().left_bottom() + egui::vec2(12.0, -12.0))
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
                 .fill(crate::theme::panel(ui))
@@ -4875,7 +4883,7 @@ fn crop_overlay(ui: &mut egui::Ui, crop: &CropView) -> Option<CropAction> {
                 .corner_radius(crate::theme::PANEL_RADIUS)
                 .show(ui, |ui| {
                     crate::theme::over_photograph(ui);
-                    ui.horizontal(|ui| {
+                    controls::row(ui, |ui| {
                         ui.label(egui::RichText::new(format!("{} × {}", crop.size.0, crop.size.1)).monospace().semibold());
                         controls::divider(ui);
 
