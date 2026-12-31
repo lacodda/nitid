@@ -14,6 +14,10 @@
 //! posts that to the resident's window. Whether the window in front is
 //! Explorer, and what it has selected, is asked there (`explorer`).
 //!
+//! That rule catches a hook of any program when the machine is busy enough,
+//! and nothing says that it has. So this one is put in place anew every minute:
+//! a space bar Windows stopped passing on comes back by itself.
+//!
 //! The hook runs on a thread of its own with nothing else to do, for the
 //! reason ADR 0038 gives the global key its own thread: a hook is answered
 //! from its thread's message loop, and a loop that is also busy talking to
@@ -28,8 +32,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER,
 };
 
 /// How long after a typed character a space still belongs to the typing.
@@ -171,8 +176,7 @@ pub fn listen(window: HWND) -> Result<Listening> {
             }
             HOOKED.with(|hooked| *hooked.borrow_mut() = Some((Watch::default(), target)));
 
-            let module = unsafe { GetModuleHandleW(None) }.ok();
-            let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hooked), module.map(Into::into), 0) } {
+            let mut hook = match hook() {
                 Ok(hook) => hook,
                 Err(error) => {
                     let _ = report.send(Err(error));
@@ -180,8 +184,13 @@ pub fn listen(window: HWND) -> Result<Listening> {
                 }
             };
             let _ = report.send(Ok(unsafe { GetCurrentThreadId() }));
+            unsafe { SetTimer(None, 0, ANEW_MS, None) };
 
             while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+                if message.message == WM_TIMER {
+                    hook = anew(hook);
+                    continue;
+                }
                 unsafe {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -198,6 +207,31 @@ pub fn listen(window: HWND) -> Result<Listening> {
         Ok(Err(error)) => Err(anyhow::Error::new(error).context("listening to the keyboard")),
         Err(_) => bail!("the keyboard thread ended before it could listen"),
     }
+}
+
+/// How often the hook is put in place anew.
+const ANEW_MS: u32 = 60_000;
+
+fn hook() -> windows::core::Result<HHOOK> {
+    unsafe {
+        let module = GetModuleHandleW(None).ok();
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(hooked), module.map(Into::into), 0)
+    }
+}
+
+/// The hook, in place whatever became of the one before.
+///
+/// The new one first: refused, the old one is still the best there is. No key
+/// is heard twice for it, or missed: a hook is called from this thread's
+/// message loop, and the loop is here.
+fn anew(old: HHOOK) -> HHOOK {
+    let Ok(new) = hook() else {
+        return old;
+    };
+    unsafe {
+        let _ = UnhookWindowsHookEx(old);
+    }
+    new
 }
 
 /// Whether a modifier key is down right now.
