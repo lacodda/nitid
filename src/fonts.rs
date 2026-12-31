@@ -166,7 +166,8 @@ impl Shelf {
     /// The face of `family` nearest to what `font` asks for, if this machine
     /// has the family at all.
     fn select(&mut self, family: Family, font: &Font) -> Option<FontKey> {
-        let family = self.find(&self.database.family_name(&family).to_owned())?;
+        let asked = self.database.family_name(&family).to_owned();
+        let family = self.find(&asked)?;
         let id = self.database.query(&Query {
             families: &[Family::Name(&family)],
             weight: Weight(font.weight()),
