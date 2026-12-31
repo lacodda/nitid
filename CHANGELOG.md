@@ -2,6 +2,40 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.51.0] - 2026-12-31
+
+### Bug Fixes
+- Keep a look open while its space bar is still down
+- Put the keyboard hook in place anew every minute
+- Count the zoom in the document's own pixels
+- Show colours outside sRGB on a display in HDR
+- Convert once where Windows manages a display's colour
+- Keep the crop bar off the status line and the histogram
+- Take a press where the pointer came back to
+- Uninstall a copy that is running
+- Leave the rest of the photograph alone
+- Write only the lines that changed
+- Say why a mark or a turn was refused
+
+### Features
+- Answer the space bar on Explorer's Home and Gallery
+- Say why the space bar showed nothing, and come back
+- Show a photograph in the colours it was written in
+
+### Performance
+- Find fonts by Windows' own list
+- Load Windows' libraries when they are called
+
+### Refactoring
+- Name the family before looking for it
+
+### Testing
+- Say the live answer on the error stream
+- Satisfy clippy in the order of a selection
+- Hold the window to pictures that were approved
+- Fail where a test would have skipped itself
+- Wait for the resident an install starts
+
 ## [0.50.0] - 2026-12-29
 
 ### Bug Fixes
