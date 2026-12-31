@@ -464,3 +464,28 @@ fn repeated_decodes_do_not_accumulate_processes() {
         }
     });
 }
+
+/// Text is drawn in the container with the fonts it is drawn with outside:
+/// the decoder there may read Windows' list of fonts and the files it names.
+/// The font asked for is not the one text falls back to, so a decoder that
+/// could see neither would draw something else.
+#[cfg(windows)]
+#[test]
+fn an_svg_has_its_fonts_in_the_container() {
+    let written_in = |family: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><text x="4" y="28" font-family="{family}" font-size="24">Hamburg</text></svg>"##
+        )
+    };
+    let here = |family: &str| {
+        nitid::testing::decode_here(written_in(family).as_bytes())
+            .expect("the document is sound")
+            .image
+            .pixels
+    };
+    let arial = here("Arial");
+    assert_ne!(arial, here("No Such Family On Any Machine"), "this machine has no Arial to tell apart");
+
+    let decoded = with_decoder(|| nitid::testing::decode_sandboxed(written_in("Arial").as_bytes(), nitid::testing::Format::Svg));
+    assert_eq!(decoded.expect("the container draws text").image.pixels, arial);
+}

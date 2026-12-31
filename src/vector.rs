@@ -9,7 +9,7 @@
 //!
 //! Parsing happens once per file; redrawing is the cheap half.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 // usvg and tiny-skia arrive through resvg rather than as dependencies of
@@ -47,7 +47,7 @@ impl VectorImage {
     /// size, a document past its element limit. None of that reaches the
     /// renderer.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers(&*FONTS)).context("the SVG could not be parsed")?;
+        let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers(fonts())).context("the SVG could not be parsed")?;
 
         let size = tree.size();
         let (width, height) = (size.width(), size.height());
@@ -70,13 +70,13 @@ impl VectorImage {
         (self.width.ceil().max(1.0) as u32, self.height.ceil().max(1.0) as u32)
     }
 
-    /// Draw the document into an RGBA8 image `width` by `height`.
+    /// Draw the document into an RGBA8 image `width` by `height`, or as much
+    /// smaller as [`raster_size`] makes it.
     ///
     /// The aspect ratio is taken from the caller: it asks for the box the
     /// image occupies on screen, which the viewer has already fitted.
     pub fn rasterise(&self, width: u32, height: u32) -> Result<DecodedImage> {
-        let width = width.clamp(1, MAX_RASTER_SIDE);
-        let height = height.clamp(1, MAX_RASTER_SIDE);
+        let (width, height) = raster_size((width as f32, height as f32));
 
         let mut pixmap = tiny_skia::Pixmap::new(width, height).with_context(|| format!("{width}x{height} is more raster than this build can hold"))?;
 
@@ -91,6 +91,15 @@ impl VectorImage {
             pixels: straight_alpha(&pixmap),
         })
     }
+}
+
+/// The raster a picture `size` pixels large is drawn into: whole pixels, and
+/// no side past the cap. A larger one keeps its shape - a plan twice as wide as
+/// the cap and exactly as tall comes out half of both.
+pub fn raster_size(size: (f32, f32)) -> (u32, u32) {
+    let shrink = (MAX_RASTER_SIDE as f32 / size.0.max(size.1)).min(1.0);
+    let side = |length: f32| ((length * shrink).round() as u32).clamp(1, MAX_RASTER_SIDE);
+    (side(size.0), side(size.1))
 }
 
 /// What an SVG may refer to outside itself, the same for every one this build
@@ -113,14 +122,22 @@ fn resolvers(font: &dyn usvg::FontResolver) -> usvg::Resolvers<'_> {
     }
 }
 
-/// The system fonts, loaded once, when a document first draws text.
-///
-/// `<text>` in an SVG needs real fonts to draw with, and finding them means
-/// scanning the whole Windows font directory: hundreds of milliseconds, which
-/// is most of the time an SVG takes to open. The great majority of SVGs —
-/// icons, logos, diagrams — have no `<text>` in them at all and never pay it,
-/// and every later document shares the first scan.
-static FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(usvg::FontdbResolver::system);
+/// The system fonts `<text>` is drawn with, read as documents ask for them and
+/// kept for the documents after.
+#[cfg(windows)]
+static FONTS: crate::fonts::Installed = crate::fonts::Installed::new();
+
+/// The same where nitid is only built, not shipped: the whole font folder, read
+/// when a document first draws text.
+#[cfg(not(windows))]
+static FONTS: std::sync::LazyLock<usvg::FontdbResolver> = std::sync::LazyLock::new(usvg::FontdbResolver::system);
+
+fn fonts() -> &'static dyn usvg::FontResolver {
+    #[cfg(windows)]
+    return &FONTS;
+    #[cfg(not(windows))]
+    return &*FONTS;
+}
 
 /// Convert the pixmap's premultiplied samples to the straight alpha the
 /// renderer uploads.
@@ -268,5 +285,14 @@ mod tests {
     fn an_absurd_size_is_capped_rather_than_attempted() {
         let raster = VectorImage::parse(SQUARE).unwrap().rasterise(u32::MAX, 10).unwrap();
         assert_eq!(raster.width, MAX_RASTER_SIDE);
+    }
+
+    /// The cap is on the picture, not on each of its sides: a plan declared
+    /// larger than it used to come out squeezed along its longer one.
+    #[test]
+    fn a_capped_raster_keeps_its_shape() {
+        assert_eq!(raster_size((300.4, 200.0)), (300, 200));
+        assert_eq!(raster_size((16384.0, 8192.0)), (8192, 4096));
+        assert_eq!(raster_size((0.2, 0.0)), (1, 1));
     }
 }

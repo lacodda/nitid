@@ -35,6 +35,8 @@ mod eyedropper;
 mod files;
 mod fit;
 mod folder;
+#[cfg(windows)]
+mod fonts;
 mod format;
 mod gpu;
 mod hdr;

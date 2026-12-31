@@ -40,6 +40,9 @@ windows-core = "0.62"
 # a dependency of `windows`; named here because the type is not re-exported.
 windows-numerics = "0.3"
 windows-registry = "0.100"
+# Which characters a font has, asked when an SVG's text needs one its own font
+# lacks. The reader the SVG library draws with, at the version it uses.
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 
 [dependencies]
 anyhow = "1"
@@ -106,7 +109,7 @@ moxcms = "0.9"
 flate2 = "1.1.9"
 half = { version = "2.7.1", features = ["bytemuck"] }
 image-webp = "0.2"
-resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 
 [dev-dependencies]
 flate2 = "1.1.9"
