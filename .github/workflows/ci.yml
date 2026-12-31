@@ -55,6 +55,10 @@ jobs:
   # rust-version is a promise to anyone building from source. Without a job
   # that actually builds on it, the number silently rots the first time a new
   # API is used — so read it from the manifest and hold it to it.
+      - name: The release build puts a picture on the screen
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .github/scripts/a-picture-on-screen.ps1 -Programs target/release
   msrv:
     name: msrv
     runs-on: ubuntu-latest

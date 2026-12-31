@@ -1,4 +1,4 @@
-// Two jobs, both done before the crate compiles.
+// Three jobs, all done before the crate compiles.
 //
 // 1. Embeds the Windows executable icon and version metadata. The icon carries
 //    the lacodda line mark at three levels — the filled tile at the smallest
@@ -14,10 +14,54 @@
 //    and from here, because a stable cargo has no way to hand a package the
 //    `cdylib` of another.
 //
-// The line's design tokens used to be a third job: two JSON files turned into
-// constants here. dowel now publishes them as Rust itself, and `src/theme.rs`
+// 3. Has the program's libraries loaded when something in them is first called,
+//    rather than all of them before `main` runs. See `ON_DEMAND`.
+//
+// The line's design tokens used to be a job here too: two JSON files turned into
+// constants. dowel now publishes them as Rust itself, and `src/theme.rs`
 // includes that file as it is (ADR 0052).
 use std::path::Path;
+
+/// The libraries of Windows the program is linked against and may never call.
+///
+/// Every one named in an executable is loaded before its first instruction,
+/// with whatever it is linked against in turn: together these took 70 ms on a
+/// laptop, which was four fifths of what starting the program took. A viewer
+/// calls half of them, a decoder in its sandbox and a command in a terminal
+/// next to none, and Explorer starts a pair of those for every thumbnail.
+///
+/// Loaded on demand they are found the way they were before, and cost what
+/// they cost only where they are used. `tests/startup.rs` holds the rest of
+/// the executable's list to what no program does without, so a dependency
+/// that brings another library along is noticed (ADR 0063).
+///
+/// `user32`, `gdi32` and `shell32` are not here on purpose. winit links them
+/// as `USER32.dll`, other crates as `user32.dll`, and Microsoft's linker builds
+/// its table for one of the spellings: what the other one asked for is outside
+/// of it, and the first call to it is a crash. The same test looks for that.
+const ON_DEMAND: [&str; 21] = [
+    "api-ms-win-core-winrt-error-l1-1-0",
+    "api-ms-win-core-winrt-l1-1-0",
+    "bcrypt",
+    "combase",
+    "d2d1",
+    "d3d11",
+    "dwmapi",
+    "dxgi",
+    "imm32",
+    "ole32",
+    "oleaut32",
+    "opengl32",
+    "propsys",
+    "setupapi",
+    "shlwapi",
+    "uiautomationcore",
+    "userenv",
+    "uxtheme",
+    "windowscodecs",
+    "winhttp",
+    "ws2_32",
+];
 
 fn main() {
     // Two conditions, and both are needed.
@@ -44,6 +88,15 @@ fn main() {
     // Asked of the target rather than of the host, for the reason the icon is.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         thumbnail_provider(&Path::new(&out).join("nitid_thumbs.dll"));
+
+        // A switch of Microsoft's linker, and the piece of its runtime that
+        // does the loading.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            for library in ON_DEMAND {
+                println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll");
+            }
+            println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        }
     }
 }
 

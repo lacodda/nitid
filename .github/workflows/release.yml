@@ -166,6 +166,9 @@ jobs:
       - name: Ask Windows for thumbnails
         shell: powershell
         run: .github/scripts/thumbnails-as-a-person.ps1 -Programs unpacked
+      - name: Open a picture
+        shell: powershell
+        run: .github/scripts/a-picture-on-screen.ps1 -Programs (Join-Path $env:LOCALAPPDATA "Programs\nitid")
 
   # Over the release before it, by that release's own updater. The updater
   # reads the published address, which a draft is not at, so this machine

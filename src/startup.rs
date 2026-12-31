@@ -10,7 +10,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// When this process started, as early as `main` can observe it.
+/// When this process started, which is before `main` did.
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
 /// Set once, when the first frame carrying an image has been presented.
@@ -92,9 +92,43 @@ fn exit_when_from(text: &str) -> Option<ExitWhen> {
 /// The prefix of the reported line, so a test can find it unambiguously.
 pub const REPORT_PREFIX: &str = "nitid: first pixels in ";
 
-/// Start the clock. Called first thing in `main`.
+/// Start the clock, at the moment the process was made. Called first thing in
+/// `main`.
+///
+/// Between the two Windows loads the program and every library it is linked
+/// against, which a person waits for as much as for the rest. Counted from
+/// `main`, as it was up to v0.50, 70 ms of that were in no report, and nobody
+/// went looking for them.
 pub fn begin() {
-    let _ = STARTED.set(Instant::now());
+    let now = Instant::now();
+    let _ = STARTED.set(now.checked_sub(loading_took()).unwrap_or(now));
+}
+
+/// How long ago this process was made.
+#[cfg(windows)]
+fn loading_took() -> Duration {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let (mut made, mut exited, mut kernel, mut user) = Default::default();
+    // SAFETY: plain queries about this process and the clock.
+    let now = unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut made, &mut exited, &mut kernel, &mut user).is_err() {
+            return Duration::ZERO;
+        }
+        GetSystemTimePreciseAsFileTime()
+    };
+    let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let took = Duration::from_nanos(ticks(now).saturating_sub(ticks(made)).saturating_mul(100));
+    // The clock on the wall may have been set in between. Nothing takes this
+    // long to load.
+    if took > Duration::from_secs(60) { Duration::ZERO } else { took }
+}
+
+#[cfg(not(windows))]
+fn loading_took() -> Duration {
+    Duration::ZERO
 }
 
 /// Note how long a startup step took, when the report is switched on.

@@ -87,17 +87,17 @@ $ nitid white-ibis.jpg
 ```
 
 <!-- historical versions -->
-The window is up in about 20 ms and the picture on screen in about a quarter
-of a second, from process start, on a 30-megapixel photograph. Run with
-`NITID_STARTUP_REPORT=1` and it says so for your own machine - here the
-installed v0.48.0 on a laptop's integrated graphics:
+A 30-megapixel photograph is on screen in about a quarter of a second, counted
+from the moment Windows makes the process. Run with `NITID_STARTUP_REPORT=1` and
+it says so for your own machine - here v0.51.0 on a laptop's integrated
+graphics:
 <!-- /historical versions -->
 
 ```
-nitid: window created at 21.0 ms
-nitid: gpu ready at 167.0 ms
-nitid: thumbnail up at 172.8 ms
-nitid: first pixels in 241.5 ms
+nitid: window created at 70.7 ms
+nitid: gpu ready at 210.6 ms
+nitid: thumbnail up at 222.3 ms
+nitid: first pixels in 247.0 ms
 ```
 
 That order is held by `tests/startup.rs`, so a change that puts a full decode

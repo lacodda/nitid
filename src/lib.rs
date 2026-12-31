@@ -483,6 +483,7 @@ fn view(paths: Vec<PathBuf>, peek: bool) -> anyhow::Result<()> {
                 // Either there was nothing to hand over — a bare launch, which
                 // should open its own window rather than silently do nothing —
                 // or the window went away between the claim and the message.
+    startup::milestone("program loaded");
             }
             // The pipe could not be made for some other reason. Say so where
             // there is somewhere to say it, and open a window anyway.
