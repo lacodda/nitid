@@ -266,11 +266,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // An extended-range linear surface wants the light as it is: 1.0 is SDR
     // white and anything above drives the display's headroom. Clamping here
     // would throw away the highlights the surface exists to carry; encoding
-    // here would be the encoding the surface does not expect. Only the floor
-    // is held, because negative light is not a colour.
+    // here would be the encoding the surface does not expect. Light below zero
+    // stays too: the surface is stated in BT.709's primaries, and a negative
+    // amount of one of them is how it says a colour they cannot make — the
+    // reds and greens of a Display P3 photograph, which a wide panel can.
     if colour.extended_range != 0u {
-        let light = max(rgb, vec3<f32>(0.0));
-        return vec4<f32>(mix(background, light, sampled.a), 1.0);
+        return vec4<f32>(mix(background, rgb, sampled.a), 1.0);
     }
 
     let clipped = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));

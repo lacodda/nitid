@@ -33,7 +33,7 @@ The second fact the measurement produced is about the display rather than the AP
 
 **nitid outputs HDR through `ExtendedSrgbLinear` on `Rgba16Float`.**
 
-The shader's existing output — linear light — is written to the surface unencoded and unclamped above 1.0. The floor is still held at zero, because negative light is not a colour. No tone mapping is applied and no highlights are scaled: an SDR image contains nothing above SDR white, so on an HDR surface it lands exactly where it lands on an SDR one, which is the correct result and is asserted as such by drawing both and comparing.
+The shader's existing output — linear light — is written to the surface unencoded and unclamped above 1.0. The floor is still held at zero, because negative light is not a colour. (It is: that is how scRGB writes a colour outside BT.709. [ADR 0061](0061-windows-manages-the-colour-of-some-displays.md) lets it through.) No tone mapping is applied and no highlights are scaled: an SDR image contains nothing above SDR white, so on an HDR surface it lands exactly where it lands on an SDR one, which is the correct result and is asserted as such by drawing both and comparing.
 
 `Bt2100Pq` is not configured. It would mean encoding for a colour space to have the compositor decode it again, in exchange for nothing the viewer can currently show — the decoders upstream deliver 8 bits per channel (see the wider-buffer stage that follows this one).
 
