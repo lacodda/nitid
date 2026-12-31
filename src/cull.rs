@@ -37,7 +37,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::format::Format;
 
@@ -207,11 +207,11 @@ fn from_exif(stars: Option<u32>, percent: Option<u32>) -> Mark {
 /// turn. A file that is refused has not been touched.
 pub fn write(path: &Path, mark: Mark) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", name_of(path)))?;
-    let marked = marked(&bytes, mark).with_context(|| format!("{} cannot carry a {} mark", name_of(path), mark.name()))?;
+    let marked = marked(&bytes, mark).map_err(|why| anyhow!("{} cannot carry a {} mark: {why:#}", name_of(path), mark.name()))?;
     if marked == bytes {
         return Ok(());
     }
-    crate::whole::replace(path, &marked).with_context(|| format!("{} could not be written", name_of(path)))
+    crate::whole::replace(path, &marked).map_err(|why| anyhow!("{} could not be written: {why:#}", name_of(path)))
 }
 
 /// The same file carrying the mark.
@@ -261,7 +261,7 @@ fn name_of(path: &Path) -> String {
 mod xmp {
     use std::ops::Range;
 
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result, bail};
 
     use super::{Mark, REJECTED_RATING};
     use crate::embedded::{app1, with_app1};
@@ -294,11 +294,14 @@ mod xmp {
     }
 
     /// The JPEG with an XMP rating that agrees with `mark`, or `None` when it
-    /// does as it is, and for a container this does not know: only a JPEG can
+    /// does as it is, and in a container this does not know: only a JPEG can
     /// be given a packet, because putting one into another means knowing that
     /// container's rules.
     pub(super) fn with_mark(bytes: &[u8], mark: Mark) -> Result<Option<Vec<u8>>> {
         if !bytes.starts_with(&[0xFF, 0xD8]) {
+            if mark == Mark::Reject {
+                bail!("only a JPEG has room for one");
+            }
             return Ok(None);
         }
         let there = app1(bytes, SIGNATURE);
@@ -751,7 +754,10 @@ mod tests {
         for mark in [Mark::Keep, Mark::Reject] {
             let refusal = write(&path, mark).expect_err("a PNG cannot carry a mark, and has to say so");
             let said = format!("{refusal}");
-            assert!(said.contains("cannot carry"), "the refusal does not say what is wrong: {said}");
+            assert!(
+                said.ends_with("no other program would see one in a PNG"),
+                "the refusal does not say what is wrong: {said}"
+            );
             assert_eq!(read(&path), Mark::Unmarked, "a refused mark was left in the file anyway");
             // And the refusal left the photograph alone: a viewer that
             // declines an operation must decline all of it.

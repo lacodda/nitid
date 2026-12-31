@@ -445,13 +445,22 @@ struct Message {
 }
 
 impl Toast {
+    /// How long it is up: longer when there is more to read, as in a refusal
+    /// that says why.
+    fn lifetime(&self) -> Duration {
+        /// What is read in the time every message has.
+        const AT_A_GLANCE: usize = 40;
+        const A_CHARACTER: Duration = Duration::from_millis(50);
+        let more = self.text.chars().count().saturating_sub(AT_A_GLANCE);
+        TOAST_LIFETIME + A_CHARACTER * u32::try_from(more.min(200)).unwrap_or(0)
+    }
+
     /// How opaque this toast is now, or `None` once it is finished.
     fn opacity(&self, now: Instant) -> Option<f32> {
-        let age = now.saturating_duration_since(self.raised);
-        if age >= TOAST_LIFETIME {
+        let remaining = (self.raised + self.lifetime()).saturating_duration_since(now);
+        if remaining.is_zero() {
             return None;
         }
-        let remaining = TOAST_LIFETIME - age;
         Some(if remaining >= TOAST_FADE {
             1.0
         } else {
@@ -1173,7 +1182,7 @@ impl Interface {
     /// toast is actually up: the fade has to be drawn to be seen.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         self.toasts.retain(|toast| toast.opacity(now).is_some());
-        self.toasts.iter().map(|toast| toast.raised + TOAST_LIFETIME).min()
+        self.toasts.iter().map(|toast| toast.raised + toast.lifetime()).min()
     }
 
     /// Lay out one frame, and report what was asked of it.
@@ -4502,20 +4511,26 @@ fn toast_stack(ui: &mut egui::Ui, toasts: &[Message], lift: f32) {
                     .shadow(shadow)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.horizontal(|ui| match &toast.about {
+                        let text = egui::RichText::new(&toast.text).color(faded(palette.text));
+                        match &toast.about {
+                            // On more lines where there is no room for one:
+                            // the end of it is where the reason is.
                             None => {
-                                ui.label(egui::RichText::new(&toast.text).color(faded(palette.text)));
+                                ui.set_max_width((window - 72.0).clamp(120.0, 640.0));
+                                ui.add(egui::Label::new(text).wrap());
                             }
                             Some(about) => {
-                                let (tick, _) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), egui::Sense::hover());
-                                crate::icons::paint(ui, Icon::Check, 16.0, tick, faded(palette.good));
-                                ui.label(egui::RichText::new(&toast.text).semibold().color(faded(palette.text)));
-                                let font = egui::TextStyle::Monospace.resolve(ui.style());
-                                let measure = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), palette.dim).size().x;
-                                let about = fit_tail(about, (window - 280.0).max(120.0), &measure);
-                                ui.label(monospace(about).color(faded(palette.dim)));
+                                ui.horizontal(|ui| {
+                                    let (tick, _) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), egui::Sense::hover());
+                                    crate::icons::paint(ui, Icon::Check, 16.0, tick, faded(palette.good));
+                                    ui.label(text.semibold());
+                                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                                    let measure = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), palette.dim).size().x;
+                                    let about = fit_tail(about, (window - 280.0).max(120.0), &measure);
+                                    ui.label(monospace(about).color(faded(palette.dim)));
+                                });
                             }
-                        });
+                        }
                     });
             }
         });
@@ -5880,6 +5895,30 @@ pub(crate) mod tests {
         // Finished.
         assert_eq!(toast.opacity(now + TOAST_LIFETIME), None);
         assert_eq!(toast.opacity(now + TOAST_LIFETIME * 2), None);
+
+        // One that has a reason to give is up for as long as that takes to read.
+        let refusal = Toast {
+            text: "photo.png cannot carry a keep mark: no other program would see one in a PNG".into(),
+            ..toast
+        };
+        assert_eq!(refusal.opacity(now + TOAST_LIFETIME), Some(1.0));
+        assert_eq!(refusal.opacity(now + TOAST_LIFETIME * 2), None);
+    }
+
+    /// A sentence longer than the window goes on to another line. It used to
+    /// run off both sides, and the reason at its end was never seen.
+    #[test]
+    fn a_long_toast_stays_inside_the_window() {
+        let mut interface = Interface::new(Appearance::default());
+        let mut heights = Vec::new();
+        for text in ["short", &"a photograph with a long name ".repeat(8)] {
+            interface.toasts.clear();
+            interface.toast(text, Instant::now());
+            let there = laid_out_rect(&mut interface, &status(), egui::Id::unique("toasts"), 600.0).expect("the toast is up");
+            assert!(there.left() >= 0.0 && there.right() <= 900.0, "{there:?}");
+            heights.push(there.height());
+        }
+        assert!(heights[1] > heights[0], "{heights:?}");
     }
 
     /// A toast has to be drawn as it fades, so it is the one thing here that

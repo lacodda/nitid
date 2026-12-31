@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::image_source::Orientation;
 
@@ -29,8 +29,8 @@ const ORIENTATION: u16 = 0x0112;
 /// admits the format has nowhere to put it.
 pub fn save_orientation(path: &Path, orientation: Orientation) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", name_of(path)))?;
-    let turned = turned(&bytes, orientation).with_context(|| format!("{} cannot carry the turn", name_of(path)))?;
-    crate::whole::replace(path, &turned).with_context(|| format!("{} could not be written", name_of(path)))
+    let turned = turned(&bytes, orientation).map_err(|why| anyhow!("{} cannot carry the turn: {why:#}", name_of(path)))?;
+    crate::whole::replace(path, &turned).map_err(|why| anyhow!("{} could not be written: {why:#}", name_of(path)))
 }
 
 /// The same file saying `orientation`.
@@ -240,7 +240,8 @@ mod tests {
             let path = folder.join(name);
             std::fs::write(&path, &bytes).unwrap();
             let refusal = save_orientation(&path, Orientation::Rotate90).expect_err(name);
-            assert!(refusal.to_string().contains("cannot carry the turn"), "{name}: {refusal:#}");
+            let said = refusal.to_string();
+            assert!(said.starts_with(&format!("{name} cannot carry the turn: ")), "{said}");
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name} was changed all the same");
         }
     }
