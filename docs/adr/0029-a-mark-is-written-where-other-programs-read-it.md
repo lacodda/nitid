@@ -4,7 +4,9 @@ Date: 2026-09-20
 
 ## Status
 
-Accepted.
+Accepted. Amended by
+[ADR 0065](0065-a-mark-changes-one-number-and-nothing-else.md): what another
+program wrote as XMP is kept.
 
 ## Context
 

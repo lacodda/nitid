@@ -15,25 +15,36 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use little_exif::exif_tag::ExifTag;
-use little_exif::metadata::Metadata;
+use anyhow::{Context, Result, ensure};
 
 use crate::image_source::Orientation;
 
+/// EXIF `Orientation`, IFD0.
+const ORIENTATION: u16 = 0x0112;
+
 /// Write `orientation` into the file's EXIF, leaving its pixels alone.
 ///
-/// Formats that cannot carry EXIF fail rather than silently doing nothing:
+/// Formats that cannot carry the turn fail rather than silently doing nothing:
 /// a viewer that says it saved a turn and did not is worse than one that
 /// admits the format has nowhere to put it.
 pub fn save_orientation(path: &Path, orientation: Orientation) -> Result<()> {
-    // A file with no EXIF at all is the ordinary case for anything a phone did
-    // not take, and `new_from_path` fails outright on one — measured, not
-    // assumed. An empty block is the right starting point there; the write
-    // below puts it into the file.
-    let mut metadata = Metadata::new_from_path(path).unwrap_or_else(|_| Metadata::new());
-    metadata.set_tag(ExifTag::Orientation(vec![u16::from(orientation.to_exif())]));
-    metadata.write_to_file(path).with_context(|| format!("{} cannot carry the turn", name_of(path)))
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", name_of(path)))?;
+    let turned = turned(&bytes, orientation).with_context(|| format!("{} cannot carry the turn", name_of(path)))?;
+    crate::whole::replace(path, &turned).with_context(|| format!("{} could not be written", name_of(path)))
+}
+
+/// The same file saying `orientation`.
+///
+/// Read back the way the viewer reads a file it opens, before anything is made
+/// of it: a tag can be written where it is not looked for. HEIC, AVIF and JPEG
+/// XL state the turn in the container, and go by that whatever their EXIF says.
+pub fn turned(bytes: &[u8], orientation: Orientation) -> Result<Vec<u8>> {
+    let turned = crate::embedded::with_numbers(bytes, &[(ORIENTATION, u16::from(orientation.to_exif()))])?;
+    ensure!(
+        crate::image_source::orientation_by_tag(&turned) == Some(orientation),
+        "it is kept elsewhere in this format, where nitid does not write"
+    );
+    Ok(turned)
 }
 
 /// What to call a path in a message: its last component.
@@ -193,5 +204,44 @@ mod tests {
         save_orientation(&path, Orientation::Rotate180).expect("the second turn");
 
         assert_eq!(orientation_of(&path), Some(3), "the second turn did not replace the first");
+    }
+
+    /// The other formats that go by the tag, and the ones that do not. The
+    /// second kind used to take the tag, be called turned, and open as they
+    /// were.
+    #[test]
+    fn a_turn_is_saved_where_it_will_be_read_or_not_at_all() {
+        let encoded = |format: image::ImageFormat| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(24, 16, image::Rgb([9, 90, 160]))
+                .write_to(&mut out, format)
+                .expect("a picture");
+            out.into_inner()
+        };
+        let folder = sandbox("formats");
+        let mut webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp)
+            .encode(&[9u8, 90, 160].repeat(24 * 16), 24, 16, image_webp::ColorType::Rgb8)
+            .expect("a WebP");
+        for (name, bytes) in [("a.png", encoded(image::ImageFormat::Png)), ("a.webp", webp)] {
+            let path = folder.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            save_orientation(&path, Orientation::Rotate90).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            let opened = crate::image_source::decode_here(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(opened.orientation, Orientation::Rotate90, "{name} opens as it was");
+        }
+
+        let jxl = jxl_encoder::LosslessConfig::new().encode(&[9u8, 90, 160].repeat(24 * 16), 24, 16, jxl_encoder::PixelLayout::Rgb8);
+        for (name, bytes) in [
+            ("a.jxl", jxl.expect("a JPEG XL")),
+            ("a.heic", crate::image_source::tests::a_heic()),
+            ("a.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16"/>"#.to_vec()),
+        ] {
+            let path = folder.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let refusal = save_orientation(&path, Orientation::Rotate90).expect_err(name);
+            assert!(refusal.to_string().contains("cannot carry the turn"), "{name}: {refusal:#}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name} was changed all the same");
+        }
     }
 }

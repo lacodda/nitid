@@ -19,7 +19,6 @@
 //! interrupted one stopped.
 
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -206,7 +205,7 @@ fn convert(source: &Path, asked: &Asked) -> Result<Outcome> {
     }
     let encoded = crate::export::encode(&request)?;
 
-    if !write_new(&to, &encoded)? {
+    if !crate::whole::create(&to, &encoded)? {
         // Another picture of the same name, converted at the same moment on
         // another thread, took the name between the check and the write.
         return Ok(Outcome::Left { to, why: "already there" });
@@ -238,26 +237,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
-}
-
-/// Write `bytes` to a file that must not exist yet.
-///
-/// `false` when it does: the check before the decode is a courtesy, and this
-/// is the one that holds, because the open itself refuses a name that is
-/// taken. A write that fails part-way removes what it left, so a disk that
-/// fills up does not leave a picture that opens as half a picture.
-fn write_new(path: &Path, bytes: &[u8]) -> Result<bool> {
-    let mut file = match std::fs::File::options().write(true).create_new(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(error) => return Err(error).with_context(|| format!("creating {}", path.display())),
-    };
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(error).with_context(|| format!("writing {}", path.display()));
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -335,20 +314,5 @@ mod tests {
     fn the_summary_says_only_what_happened() {
         assert_eq!(summary(3, 0, 0, 3), "converted 3 of 3");
         assert_eq!(summary(2, 1, 1, 4), "converted 2 of 4, 1 already there, 1 failed");
-    }
-
-    /// A taken name is refused by the open itself, and the file in it is not
-    /// touched.
-    #[test]
-    fn a_taken_name_is_never_written_over() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.jpg");
-        std::fs::write(&path, b"the picture that was there").unwrap();
-        assert!(!write_new(&path, b"another picture").unwrap());
-        assert_eq!(std::fs::read(&path).unwrap(), b"the picture that was there");
-
-        let fresh = dir.path().join("b.jpg");
-        assert!(write_new(&fresh, b"new").unwrap());
-        assert_eq!(std::fs::read(&fresh).unwrap(), b"new");
     }
 }

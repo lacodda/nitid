@@ -3207,7 +3207,7 @@ impl App {
 
         match crate::jpeg_lossless::crop(&bytes, rect)? {
             Ok(cropped) => {
-                std::fs::write(destination, cropped)?;
+                save_new(destination, &cropped)?;
                 self.adopt(destination);
                 Ok(name_of(destination))
             }
@@ -4201,7 +4201,7 @@ impl App {
             // the scrubbed file rather than kept out of the scrub, so there is
             // one rule about what a scrub removes and one exception applied
             // afterwards where it can be seen.
-            restore_orientation(&cleaned, format, orientation)?
+            restore_orientation(&cleaned, orientation)?
         } else {
             cleaned
         };
@@ -4217,7 +4217,7 @@ impl App {
             .unwrap_or_else(|| "jpg".to_string());
         let destination = free_name_tagged(folder, &stem, "clean", &extension).ok_or_else(|| anyhow::anyhow!("there is nowhere to put the copy"))?;
 
-        std::fs::write(&destination, cleaned).with_context(|| format!("writing {}", name_of(&destination)))?;
+        save_new(&destination, &cleaned)?;
         self.adopt(&destination);
         Ok((name_of(&destination), note))
     }
@@ -6123,6 +6123,12 @@ fn free_name_tagged(folder: &Path, stem: &str, tag: &str, extension: &str) -> Op
         .find(|candidate| !candidate.exists())
 }
 
+/// Write a picture that stands beside the one it came from, whole or not at all.
+fn save_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(crate::whole::create(path, bytes)?, "{} is already there", name_of(path));
+    Ok(())
+}
+
 /// Put an orientation tag back into a file a scrub has just emptied.
 ///
 /// The one exception to "a clean copy states nothing about itself", and it earns
@@ -6133,36 +6139,8 @@ fn free_name_tagged(folder: &Path, stem: &str, tag: &str, extension: &str) -> Op
 /// Written after the scrub rather than excluded from it so that there is one
 /// rule about what a scrub removes — everything — and one exception, applied
 /// where a reader can see it.
-fn restore_orientation(bytes: &[u8], format: crate::format::Format, orientation: Orientation) -> anyhow::Result<Vec<u8>> {
-    // `little_exif` writes to a file rather than to a buffer, so the copy goes
-    // through a temporary one. Written beside nothing the user can see, and
-    // removed either way.
-    let directory = std::env::temp_dir();
-    let name = format!("nitid-clean-{}-{}.{}", std::process::id(), nanos(), extension_for(format));
-    let scratch = directory.join(name);
-    std::fs::write(&scratch, bytes).with_context(|| "staging the clean copy")?;
-
-    let outcome = crate::rotate::save_orientation(&scratch, orientation).and_then(|()| std::fs::read(&scratch).map_err(anyhow::Error::new));
-    let _ = std::fs::remove_file(&scratch);
-    outcome
-}
-
-/// A count of nanoseconds, to keep two clean copies made in one second apart.
-fn nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_nanos())
-        .unwrap_or(0)
-}
-
-/// The extension a format's files are given, for a temporary file that has to
-/// look like one.
-fn extension_for(format: crate::format::Format) -> &'static str {
-    match format {
-        crate::format::Format::Png => "png",
-        crate::format::Format::WebP => "webp",
-        _ => "jpg",
-    }
+fn restore_orientation(bytes: &[u8], orientation: Orientation) -> anyhow::Result<Vec<u8>> {
+    crate::rotate::turned(bytes, orientation).context("the turn could not be kept in the clean copy")
 }
 
 /// A file's name on its own, for a message. Falls back to the whole path,

@@ -21,7 +21,7 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::color::ColorTransform;
 use crate::image_source::{DecodedImage, Depth, Orientation};
@@ -206,10 +206,10 @@ fn has_transparency(image: &DecodedImage) -> bool {
     }
 }
 
-/// Write the picture to `path`.
+/// Write the picture to `path`, where there must be nothing yet.
 pub fn save(request: &Request<'_>, path: &Path) -> Result<()> {
     let bytes = encode(request)?;
-    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    ensure!(crate::whole::create(path, &bytes)?, "{} is already there", path.display());
     Ok(())
 }
 

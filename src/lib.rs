@@ -30,6 +30,7 @@ mod crop;
 mod cull;
 mod drag;
 mod editor;
+mod embedded;
 mod export;
 mod eyedropper;
 mod files;
@@ -101,6 +102,7 @@ mod view;
 mod wallpaper;
 mod watch;
 
+mod whole;
 /// The pieces the integration tests reach into.
 ///
 /// Exposed for `tests/`, which drives the colour path end to end against files

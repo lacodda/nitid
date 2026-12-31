@@ -4,7 +4,9 @@ Date: 2026-09-10
 
 ## Status
 
-Accepted. Settles the question ADR 0018 left open.
+Accepted. Settles the question ADR 0018 left open. Amended by
+[ADR 0065](0065-a-mark-changes-one-number-and-nothing-else.md): HEIC does not go
+by the tag, and the rest of the file is left alone too.
 
 ## Context
 

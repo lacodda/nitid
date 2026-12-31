@@ -989,6 +989,12 @@ fn read_exif(bytes: &[u8]) -> Option<exif::Exif> {
     exif::Reader::new().read_from_container(&mut cursor).ok()
 }
 
+/// How the file says it is turned, if its format says so by the EXIF tag.
+pub fn orientation_by_tag(bytes: &[u8]) -> Option<Orientation> {
+    let by_tag = Format::detect(bytes).is_some_and(|format| !format.orients_itself() && format != Format::Avif);
+    by_tag.then(|| read_orientation(bytes))
+}
+
 /// Read the EXIF orientation tag, defaulting to upright when absent.
 ///
 /// Failures here are silent: an image shown upright is a better outcome than a
@@ -1005,7 +1011,7 @@ fn orientation_from(exif: &exif::Exif) -> Orientation {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Encode a solid-colour image so the tests do not ship binary fixtures.
@@ -1315,6 +1321,11 @@ mod tests {
     fn pixel_at(image: &DecodedImage, x: u32, y: u32) -> [u8; 3] {
         let start = ((y * image.width + x) * 4) as usize;
         [image.pixels[start], image.pixels[start + 1], image.pixels[start + 2]]
+    }
+
+    /// A HEIC of sixteen pixels a side, for the tests of what is written into one.
+    pub(crate) fn a_heic() -> Vec<u8> {
+        from_base64(HEIC_GRADIENT)
     }
 
     /// The format a modern phone photographs in, opened end to end.

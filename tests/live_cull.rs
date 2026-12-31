@@ -12,13 +12,29 @@
 //! holds. If it says "Unrated", the feature does not work however green the
 //! unit tests are.
 //!
+//! And the keys themselves are pressed on a window, over a photograph another
+//! program has written into and in a folder that is being followed.
+//!
 //! Windows-only, because the claim is about Windows. Elsewhere the gate has
 //! nothing to ask and says so by not existing.
 
 #![cfg(windows)]
 
+mod common;
+
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::window::{Key, PATIENCE, Viewer};
+
+const P: Key = (0x50, 0x19);
+const U: Key = (0x55, 0x16);
+const X: Key = (0x58, 0x2D);
+
+/// What another program left in the file, and what it goes by.
+const THEIRS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:subject><rdf:Bag><rdf:li>a keyword</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>"#;
 
 /// Somewhere to write files that is not the owner's disk proper.
 fn sandbox(name: &str) -> PathBuf {
@@ -155,4 +171,56 @@ fn a_reject_does_not_look_like_a_rating_to_windows() {
     // And it is still a reject to us — "looks unrated to Windows" must not be
     // achieved by simply not writing anything.
     assert!(nitid::testing::is_rejected(&path), "the reject was not recorded at all");
+}
+
+/// What the keys leave of a photograph that came with something in it: the
+/// picture and the keywords, and no other file beside it (ADR 0065).
+#[test]
+fn a_photograph_is_marked_and_keeps_what_it_came_with() {
+    let folder = tempfile::tempdir().expect("a place for the picture");
+    let photograph = folder.path().join("a.jpg");
+    common::picture(&photograph, 90);
+    let bare = std::fs::read(&photograph).expect("the picture");
+    let payload = [b"http://ns.adobe.com/xap/1.0/\0", THEIRS.as_bytes()].concat();
+    let length = u16::try_from(payload.len() + 2).expect("a short packet").to_be_bytes();
+    std::fs::write(&photograph, [&bare[..2], &[0xFF, 0xE1], &length, &payload, &bare[2..]].concat()).expect("writing the picture");
+
+    let mut viewer = Viewer::open_unrecorded(&photograph, "");
+    let title = viewer.title();
+    for (key, stars, rejected) in [(P, 1, false), (X, 0, true), (P, 1, false), (U, 0, false)] {
+        viewer.press(key);
+        let asked = Instant::now();
+        while says(&photograph) != (stars, rejected) {
+            assert!(asked.elapsed() < PATIENCE, "after {key:?} the file says {:?}", says(&photograph));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let now = std::fs::read(&photograph).expect("the picture");
+        assert!(has(&now, "<rdf:li>a keyword</rdf:li>"), "{key:?} lost a keyword");
+        assert!(now.ends_with(&bare[bare.len() - 200..]), "{key:?} changed the picture");
+        let names: Vec<_> = std::fs::read_dir(folder.path())
+            .expect("the folder")
+            .map(|entry| entry.expect("a name").file_name())
+            .collect();
+        assert_eq!(names, ["a.jpg"]);
+    }
+    assert!(viewer.is_running());
+    assert_eq!(viewer.title(), title);
+    viewer.close();
+}
+
+/// The stars Explorer would show, and whether an editing program would take it
+/// for rejected.
+fn says(photograph: &Path) -> (u32, bool) {
+    let Ok(bytes) = std::fs::read(photograph) else {
+        return (u32::MAX, false);
+    };
+    let stars = exif::Reader::new()
+        .read_from_container(&mut Cursor::new(&bytes))
+        .ok()
+        .and_then(|read| read.get_field(exif::Tag(exif::Context::Tiff, 0x4746), exif::In::PRIMARY)?.value.get_uint(0));
+    (stars.unwrap_or(0), has(&bytes, r#"xmp:Rating="-1""#))
+}
+
+fn has(bytes: &[u8], text: &str) -> bool {
+    bytes.windows(text.len()).any(|window| window == text.as_bytes())
 }

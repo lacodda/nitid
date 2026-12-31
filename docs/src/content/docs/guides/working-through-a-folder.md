@@ -40,16 +40,21 @@ The alternative, a small file written beside the picture, would have been a
 mark only nitid could see, and it would be left behind the first time the
 photograph was copied somewhere.
 
-Only the metadata block is rewritten. A marked JPEG is identical to the one
-that went in from its start-of-scan marker onward — the same promise `Ctrl+S`
-makes for a turn, and for the same reason: nothing here runs an encoder over
-your pixels.
+Only the mark is written. A marked JPEG is identical to the one that went in
+from its start-of-scan marker onward — the same promise `Ctrl+S` makes for a
+turn: nothing here runs an encoder over your pixels. What the camera and other
+programs wrote into the file stays as well, keywords and editing settings
+included. And the file is replaced by a finished copy of itself, in one step:
+a card pulled out in the middle of a pass leaves the photograph as it was.
 
 **A format with nowhere to put the mark says so.** JPEG carries both marks.
 Some formats take a rating but have no room for a reject, and some take
-neither; in every case the viewer reads the file back before it calls the mark
-saved, and tells you when it did not take rather than reporting a success the
+neither; in every case the viewer reads the mark back before it touches the
+file, and tells you when it did not take rather than reporting a success the
 file does not contain. The file is left exactly as it was.
+
+**Stars given elsewhere are a keep**, whether they came from Explorer, from an
+editing program or from the camera.
 
 **`M` walks only the pictures that are marked.** The arrow keys then step
 between the frames you judged and skip everything you did not, and the count in
@@ -97,7 +102,8 @@ turned in every other program too. Nothing is re-encoded to do it — the file's
 orientation tag is rewritten and the compressed image data is left exactly as
 it was, byte for byte. A photograph turned this way a hundred times is the same
 photograph. `F` mirrors the picture left to right, `Shift+F` top to bottom, and
-those save the same way.
+those save the same way. JPEG, PNG, WebP and TIFF can be turned like this; HEIC,
+AVIF and JPEG XL keep the turn elsewhere, and nitid says that it cannot write it.
 
 **`Ctrl+Shift+S` saves the picture as something else.** JPEG, PNG or WebP,
 beside the file it came from, under a name you type — the original is never
