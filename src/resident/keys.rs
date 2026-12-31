@@ -28,8 +28,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// How long after a typed character a space still belongs to the typing.
@@ -125,7 +125,7 @@ pub fn stroke(key: u32, down: bool, held: Held) -> Stroke {
 }
 
 /// The message the hook posts to the resident's window when a press asks for
-/// a look.
+/// a look, with the window that was in front of it as the first parameter.
 pub const WM_LOOK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
 /// The hook, while it is installed: dropping this takes it off.
@@ -227,8 +227,11 @@ unsafe extern "system" fn hooked(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 if let Some((watch, target)) = hooked.borrow_mut().as_mut()
                     && watch.look(stroke, Instant::now())
                 {
+                    // Read here rather than when the message is: this press
+                    // may be the one that closes the window in front.
                     unsafe {
-                        let _ = PostMessageW(Some(HWND(*target as *mut _)), WM_LOOK, WPARAM(0), LPARAM(0));
+                        let front = GetForegroundWindow();
+                        let _ = PostMessageW(Some(HWND(*target as *mut _)), WM_LOOK, WPARAM(front.0 as usize), LPARAM(0));
                     }
                 }
             });

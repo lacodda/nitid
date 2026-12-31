@@ -23,6 +23,9 @@ folder, the wheel zooms, `I` says what the file is.
   shows, rather than closing it. Opened from Explorer any other way - a
   double-click, *Open with* - it is an ordinary window again, and **Space**
   steps to the next picture.
+- **Home and Gallery** in Windows 11 answer like a folder. There **Space** also
+  selects or unselects the file, which is Explorer's own doing; the look shows
+  the file you are on either way.
 - During a slideshow or a comparison **Space** is theirs, as it is anywhere
   else; `Esc` still closes the window.
 

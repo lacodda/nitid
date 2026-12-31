@@ -303,7 +303,7 @@ fn taskbar_created() -> u32 {
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         keys::WM_LOOK => {
-            look();
+            look(HWND(wparam.0 as *mut _));
             LRESULT(0)
         }
         WM_TRAY => {
@@ -387,10 +387,10 @@ fn menu(window: HWND, at: WPARAM) {
     }
 }
 
-/// The space bar was pressed in a way that asks for a look: if Explorer is in
-/// front with pictures selected, show them.
-fn look() {
-    let Some(selection) = explorer::selected_in_front() else {
+/// The space bar was pressed in front of `front` in a way that asks for a
+/// look: if that is Explorer with pictures selected, show them.
+fn look(front: HWND) {
+    let Ok(selection) = explorer::selected_in(front) else {
         return;
     };
     let Some(wanted) = worth_a_look(selection.paths.clone()) else {

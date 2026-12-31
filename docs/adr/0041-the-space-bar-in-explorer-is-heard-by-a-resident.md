@@ -48,7 +48,8 @@ window. `Ctrl+Space` and `Shift+Space` are Explorer's.
 front must be a folder window (`CabinetWClass`) or the desktop (`Progman`,
 `WorkerW`), and the keyboard must be in its list of files — a `DirectUIHWND`
 or `SysListView32` inside `SHELLDLL_DefView`, which leaves out a rename, the
-address bar, the search box and the tree of folders. Then `ShellWindows` gives
+address bar, the search box and the tree of folders. (Home and Gallery are
+drawn another way: see the amendment below.) Then `ShellWindows` gives
 the folder window's browser — the tab on top, in Windows 11, matched by its
 `ShellTabWindowClass` — or the desktop's, and its `IFolderView` gives the
 selection as shell items with paths. Items with no path on disk are left out.
@@ -107,3 +108,38 @@ A look from a cold start pays a cold start, about a third of a second; with a
 window open it is a hand-over. Only Explorer and the desktop are heard: other
 file managers, and the Open and Save dialogs, are lists of files Explorer's
 automation does not reach.
+
+## Amended in 0.51: a look that flashed, and the pages XAML draws
+
+**A key still down when a window gets the keyboard was not pressed in it.**
+winit makes up a press for every key it finds held as its window takes the
+focus, so that a game knows what is down. The space bar that asked for a look
+is held for a tenth of a second and the window is up in less when it was
+already open, so the look was ended by the press that began it: a window that
+came and went. The viewer now counts a press only when it saw the key go down
+while it had the keyboard, and hears a held key from before as nothing until it
+is let go (`held`).
+
+**A press is asked about in the window it was made in.** The hook hears the
+press that ends a look as well. By the time the resident asked who was in
+front, the viewer could be gone and Explorer back with its file still selected,
+and the look returned. The hook now sends the window in front along with the
+press, and the resident answers only for that one.
+
+**Home and Gallery are lists of files too.** Windows 11 draws them in XAML: the
+window with the keyboard is an `InputSiteWindowClass` inside the same
+`SHELLDLL_DefView`, and `IFolderView` answers for them as for any folder.
+Two things are their own. A box for typing in them is not a window, so what has
+the keyboard is asked of UI Automation. And their space bar is not idle: it
+selects the file under the keyboard or takes it out of the selection, at once,
+so whether the file pressed on is among the selected ones is a race. The file
+under the keyboard is therefore always part of the answer, and comes first.
+Nothing in a row says which file it is but its name, and Home can show two of
+one name; Gallery numbers its rows, and on Home the rows of that name are
+counted. A page that has drawn only some of the rows of a name does not say,
+and what is selected answers alone.
+
+`resident::explorer` has a third live test, run by hand: it opens both pages of
+the machine it runs on, gives a dozen rows the keyboard in turn and asks which
+file it is, before the page hears a space and after. It prints how many were
+right and no names.

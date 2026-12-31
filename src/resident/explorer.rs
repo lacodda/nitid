@@ -22,16 +22,31 @@
 //! itself. A space typed while renaming a file, in the address bar or in the
 //! search box is a space in a name, and Explorer's tree of folders on the left
 //! is not a selection of pictures.
+//!
+//! Windows 11 draws the view in one of two ways: a folder by the old list,
+//! whose boxes for typing are windows with a class of their own, and Home and
+//! Gallery by XAML in a single window, where a box for typing is told from a
+//! file only by asking UI Automation what has the keyboard.
+//!
+//! Those two pages also do something of their own with the space bar: it
+//! selects the file under the keyboard, or takes it out of the selection. By
+//! the time the page is asked, the picture just pressed on may be the one no
+//! longer selected - so it is asked for the file under the keyboard as well.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree, IServiceProvider};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree, IServiceProvider};
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_PositionInSetPropertyId, UIA_SizeOfSetPropertyId,
+};
 use windows::Win32::UI::Shell::{
-    CSIDL_DESKTOP, IFolderView, IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellItemArray, IShellView, IShellWindows, IWebBrowserApp,
-    SID_STopLevelBrowser, SIGDN_FILESYSPATH, SVGIO_BACKGROUND, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    _SVGIO, CSIDL_DESKTOP, IFolderView, IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellItem, IShellItemArray, IShellView, IShellWindows,
+    IWebBrowserApp, SID_STopLevelBrowser, SIGDN, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SVGIO_ALLVIEW, SVGIO_BACKGROUND, SVGIO_FLAG_VIEWORDER,
+    SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -61,8 +76,19 @@ pub fn front_of(class: &str) -> Option<Front> {
     }
 }
 
-/// Whether the keyboard is in a view of files, from the class of the window
-/// that has it outwards.
+/// Where in Explorer's window the keyboard is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// In the list of files.
+    Files,
+    /// In a page of files XAML draws, whose boxes for typing are not windows
+    /// and have to be asked about.
+    Page,
+    /// Anywhere else.
+    Elsewhere,
+}
+
+/// Where the keyboard is, from the class of the window that has it outwards.
 ///
 /// The files themselves are drawn by a `DirectUIHWND` in a folder window and
 /// a `SysListView32` on the desktop, and both sit inside the shell's view
@@ -70,11 +96,35 @@ pub fn front_of(class: &str) -> Option<Front> {
 /// of folders is a `SysTreeView32` outside the view; the address bar and the
 /// search box are neither — so the focused window has to be the list *and*
 /// be inside the view.
-pub fn in_view_of_files(chain: &[String]) -> bool {
-    let Some(focus) = chain.first() else {
-        return false;
-    };
-    matches!(focus.as_str(), "DirectUIHWND" | "SysListView32") && chain.iter().skip(1).any(|class| class == "SHELLDLL_DefView")
+///
+/// Home and Gallery are drawn by XAML in an `InputSiteWindowClass`, inside the
+/// view like any other list. The toolbar and the address bar of Windows 11 are XAML in a
+/// window of the same class, outside it.
+pub fn place_of(chain: &[String]) -> Place {
+    let in_view = chain.iter().skip(1).any(|class| class == "SHELLDLL_DefView");
+    match chain.first().map(String::as_str) {
+        Some("DirectUIHWND" | "SysListView32") if in_view => Place::Files,
+        Some("InputSiteWindowClass") if in_view => Place::Page,
+        _ => Place::Elsewhere,
+    }
+}
+
+/// Why a press of the space bar found nothing to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Miss {
+    /// Another program is in front, and the space bar is its own.
+    NotExplorer,
+    /// The window the key was pressed in front of is not in front any more.
+    Moved,
+    /// The keyboard is in Explorer but not in the files: the classes of the
+    /// windows it is in, innermost first.
+    Elsewhere(Vec<String>),
+    /// The keyboard is in a box for typing among the files.
+    Typing,
+    /// Explorer would not hand out the view in front.
+    NoView,
+    /// No file on disk is selected.
+    Nothing,
 }
 
 /// What is selected in Explorer's window in front, and the view it is
@@ -84,23 +134,146 @@ pub struct Selection {
     view: IShellView,
 }
 
-/// The files selected in Explorer's window in front.
+/// The files selected in `front`, the window that was in front when the space
+/// bar went down.
 ///
-/// `None` when the window in front is not Explorer's, when the keyboard is
-/// somewhere in it other than the files, or when nothing selected is a file
-/// on disk — a library, a zip, "This PC". The order is the view's.
-pub fn selected_in_front() -> Option<Selection> {
-    let front = unsafe { GetForegroundWindow() };
-    let kind = front_of(&class_of(front))?;
-    if !in_view_of_files(&focus_chain(front)) {
-        return None;
+/// Asked of that window and no other. The press that ends a look is heard here
+/// as well, and by the time this looks the viewer may have gone and left
+/// Explorer in front, its file still selected: the look would come straight
+/// back.
+///
+/// Nothing selected is a file on disk in a library, a zip, "This PC". The
+/// order is the view's.
+pub fn selected_in(front: HWND) -> Result<Selection, Miss> {
+    let kind = front_of(&class_of(front)).ok_or(Miss::NotExplorer)?;
+    if unsafe { GetForegroundWindow() } != front {
+        return Err(Miss::Moved);
     }
+    let focus = focus_in(front);
+    let chain = chain_from(focus);
+    let page = match place_of(&chain) {
+        Place::Files => None,
+        Place::Page => Some(focus),
+        Place::Elsewhere => return Err(Miss::Elsewhere(chain)),
+    };
     let view = match kind {
         Front::Folder => folder_view(front),
         Front::Desktop => desktop_view(),
-    }?;
-    let paths = selection(&files_of(&view)?);
-    (!paths.is_empty()).then_some(Selection { paths, view })
+    }
+    .ok_or(Miss::NoView)?;
+    let files = files_of(&view).ok_or(Miss::NoView)?;
+    let paths = match page {
+        None => selection(&files),
+        Some(page) => match under_the_keyboard(page, &files) {
+            Under::Typing => return Err(Miss::Typing),
+            Under::File(file) => with_first(file, selection(&files)),
+            Under::Unknown => selection(&files),
+        },
+    };
+    if paths.is_empty() {
+        return Err(Miss::Nothing);
+    }
+    Ok(Selection { paths, view })
+}
+
+/// What has the keyboard in a page XAML draws.
+#[derive(Debug, PartialEq, Eq)]
+enum Under {
+    /// A box for typing.
+    Typing,
+    /// This file.
+    File(PathBuf),
+    /// Something else, or a file that could not be told from another. What is
+    /// selected still answers.
+    Unknown,
+}
+
+/// Ask UI Automation what has the keyboard in `page`, and `files` which file
+/// that is.
+///
+/// Nothing in a row says which file it is but its name, and Home, which gathers
+/// files from every folder, may well show two of one name. The row is matched
+/// by its place: Gallery numbers its rows; Home does not, and there the rows of
+/// that name are counted instead.
+fn under_the_keyboard(page: HWND, files: &IFolderView) -> Under {
+    let asked = || -> windows::core::Result<Under> {
+        unsafe {
+            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let root = automation.ElementFromHandle(page)?;
+            let focused = automation.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true))?;
+            let row = root.FindFirst(TreeScope_Descendants, &focused)?;
+            let kind = row.CurrentControlType()?;
+            if kind == UIA_EditControlTypeId {
+                return Ok(Under::Typing);
+            }
+            if kind != UIA_ListItemControlTypeId {
+                return Ok(Under::Unknown);
+            }
+            let name = row.CurrentName()?;
+            let items: IShellItemArray = files.Items(_SVGIO(SVGIO_ALLVIEW.0 | SVGIO_FLAG_VIEWORDER.0))?;
+            let count = items.GetCount()?;
+
+            let number = |property| -> Option<u32> { u32::try_from(i32::try_from(&row.GetCurrentPropertyValue(property).ok()?).ok()?).ok() };
+            if let (Some(place), Some(of)) = (number(UIA_PositionInSetPropertyId), number(UIA_SizeOfSetPropertyId))
+                && of == count
+                && (1..=count).contains(&place)
+            {
+                let item = items.GetItemAt(place - 1)?;
+                if text_of(&item, SIGDN_NORMALDISPLAY).is_some_and(|there| name == there) {
+                    return Ok(text_of(&item, SIGDN_FILESYSPATH).map_or(Under::Unknown, |path| Under::File(path.into())));
+                }
+            }
+            if count > MOST_COUNTED {
+                return Ok(Under::Unknown);
+            }
+
+            let same_name = automation.CreateAndCondition(
+                &automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ListItemControlTypeId.0))?,
+                &automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(name.clone()))?,
+            )?;
+            let rows = root.FindAll(TreeScope_Descendants, &same_name)?;
+            let rows = (0..rows.Length()?).map(|at| rows.GetElement(at)).collect::<windows::core::Result<Vec<_>>>()?;
+            let at = rows
+                .iter()
+                .position(|other| automation.CompareElements(&row, other).is_ok_and(|same| same.as_bool()));
+            let named: Vec<IShellItem> = (0..count)
+                .filter_map(|at| items.GetItemAt(at).ok())
+                .filter(|item| text_of(item, SIGDN_NORMALDISPLAY).is_some_and(|there| name == there))
+                .collect();
+            Ok(which_of(at, rows.len(), named.len())
+                .and_then(|at| text_of(&named[at], SIGDN_FILESYSPATH))
+                .map_or(Under::Unknown, |path| Under::File(path.into())))
+        }
+    };
+    asked().unwrap_or(Under::Unknown)
+}
+
+/// The most files whose names are read to find one. Each is a question to
+/// Explorer; Home shows a few dozen.
+const MOST_COUNTED: u32 = 500;
+
+/// Which of `files` files of one name a row is: the `at`th of the `rows` rows
+/// with that name. A page that has not drawn all its rows cannot say, unless
+/// there is only one file it can be.
+fn which_of(at: Option<usize>, rows: usize, files: usize) -> Option<usize> {
+    if files == 1 {
+        return Some(0);
+    }
+    at.filter(|_| rows == files)
+}
+
+/// The file under the keyboard, then whatever else is selected.
+///
+/// It goes first whether or not it is still among the selected ones, so that
+/// the answer does not depend on whether the page has heard the space bar yet.
+fn with_first(file: PathBuf, selected: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut paths = vec![file];
+    for path in selected {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 impl Selection {
@@ -143,19 +316,22 @@ fn class_of(window: HWND) -> String {
     String::from_utf16_lossy(&name[..length.max(0) as usize])
 }
 
-/// The classes from the window with the keyboard in `front`'s thread out to
-/// the top, the focused one first.
-fn focus_chain(front: HWND) -> Vec<String> {
+/// The window with the keyboard in `front`'s thread, which may be none.
+fn focus_in(front: HWND) -> HWND {
     let thread = unsafe { GetWindowThreadProcessId(front, None) };
     let mut info = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err() || info.hwndFocus.is_invalid() {
-        return Vec::new();
+    match unsafe { GetGUIThreadInfo(thread, &mut info) } {
+        Ok(()) => info.hwndFocus,
+        Err(_) => HWND::default(),
     }
+}
+
+/// The classes from `window` out to the top, its own first.
+fn chain_from(mut window: HWND) -> Vec<String> {
     let mut chain = Vec::new();
-    let mut window = info.hwndFocus;
     // Bounded: a chain of windows is a handful deep, and a loop that trusted
     // another process's window tree to end would be a loop that might not.
     for _ in 0..32 {
@@ -239,13 +415,18 @@ fn selection(view: &IFolderView) -> Vec<PathBuf> {
     (0..count)
         .filter_map(|index| {
             let item = unsafe { items.GetItemAt(index) }.ok()?;
-            let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
-            let path = unsafe { name.to_string() }.ok();
-            // The shell allocated the name; the caller frees it.
-            unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
-            path.map(PathBuf::from)
+            text_of(&item, SIGDN_FILESYSPATH).map(PathBuf::from)
         })
         .collect()
+}
+
+/// One of an item's names.
+fn text_of(item: &IShellItem, which: SIGDN) -> Option<String> {
+    let name = unsafe { item.GetDisplayName(which) }.ok()?;
+    let text = unsafe { name.to_string() }.ok();
+    // The shell allocated the name; the caller frees it.
+    unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
+    text
 }
 
 /// The folder window showing `file`, its view, and where `file` is in it:
@@ -307,9 +488,30 @@ mod tests {
             "ShellTabWindowClass",
             "CabinetWClass",
         ]);
-        assert!(in_view_of_files(&folder));
+        assert_eq!(place_of(&folder), Place::Files);
         let desktop = chain(&["SysListView32", "SHELLDLL_DefView", "Progman"]);
-        assert!(in_view_of_files(&desktop));
+        assert_eq!(place_of(&desktop), Place::Files);
+    }
+
+    /// Home, as Windows 11 26300 draws it: the window with the keyboard is a
+    /// XAML page's, inside the view of files. The address bar's window has the
+    /// same class and is outside it.
+    #[test]
+    fn home_is_a_page_of_files_and_the_address_bar_is_not() {
+        let home = chain(&[
+            "InputSiteWindowClass",
+            "Microsoft.UI.Content.DesktopChildSiteBridge",
+            "FileExplorer_FolderViewIsland",
+            "SHELLDLL_DefView",
+            "CtrlNotifySink",
+            "DirectUIHWND",
+            "DUIViewWndClassName",
+            "ShellTabWindowClass",
+            "CabinetWClass",
+        ]);
+        assert_eq!(place_of(&home), Place::Page, "the space bar does nothing on Home");
+        let address_bar = chain(&["InputSiteWindowClass", "Microsoft.UI.Content.DesktopChildSiteBridge", "CabinetWClass"]);
+        assert_eq!(place_of(&address_bar), Place::Elsewhere, "a space in the address bar was taken for a look");
     }
 
     /// A space typed into a name — a rename, the address bar, the search
@@ -317,14 +519,14 @@ mod tests {
     #[test]
     fn a_box_for_typing_and_the_tree_are_not() {
         let rename = chain(&["Edit", "DirectUIHWND", "SHELLDLL_DefView", "CabinetWClass"]);
-        assert!(!in_view_of_files(&rename), "a space in a rename was taken for a look");
+        assert_eq!(place_of(&rename), Place::Elsewhere, "a space in a rename was taken for a look");
         let tree = chain(&["SysTreeView32", "NamespaceTreeControl", "CabinetWClass"]);
-        assert!(!in_view_of_files(&tree));
+        assert_eq!(place_of(&tree), Place::Elsewhere);
         // The ribbon and the details pane are drawn by DirectUI as well, but
         // outside the view of files.
         let elsewhere = chain(&["DirectUIHWND", "CtrlNotifySink", "CabinetWClass"]);
-        assert!(!in_view_of_files(&elsewhere));
-        assert!(!in_view_of_files(&[]));
+        assert_eq!(place_of(&elsewhere), Place::Elsewhere);
+        assert_eq!(place_of(&[]), Place::Elsewhere);
     }
 
     /// A folder window on a temporary folder, its view, and where `name` is
@@ -413,10 +615,131 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         select(&view, at);
-        let in_front = selected_in_front().map(|selection| selection.paths);
+        let in_front = selected_in(opened).map(|selection| selection.paths);
         let _ = unsafe { window.Quit() };
 
-        assert_eq!(in_front, Some(vec![chosen]), "the window in front did not answer as the resident asks it");
+        assert_eq!(in_front, Ok(vec![chosen]), "the window in front did not answer as the resident asks it");
+    }
+
+    /// A row is told from others of its name by its place among them, and by
+    /// nothing when the page has drawn only some of them.
+    #[test]
+    fn a_row_is_one_file_or_none() {
+        assert_eq!(which_of(Some(0), 1, 1), Some(0));
+        assert_eq!(which_of(Some(1), 2, 2), Some(1), "the second file of a name was taken for the first");
+        assert_eq!(which_of(Some(0), 1, 2), None, "a file was guessed at");
+        assert_eq!(which_of(None, 2, 2), None);
+        // Drawn twice, as a favourite and among the recent: the same file.
+        assert_eq!(which_of(Some(1), 2, 1), Some(0));
+        assert_eq!(which_of(Some(0), 1, 0), None);
+    }
+
+    /// The page selects and lets go of a file on the space bar by itself, so
+    /// the answer is the same with the file in the selection and out of it.
+    #[test]
+    fn the_file_under_the_keyboard_is_looked_at_first() {
+        let [a, b, c] = ["a", "b", "c"].map(PathBuf::from);
+        assert_eq!(with_first(b.clone(), vec![]), [b.clone()]);
+        assert_eq!(with_first(b.clone(), vec![b.clone()]), [b.clone()]);
+        let several = [b.clone(), a.clone(), c.clone()];
+        assert_eq!(with_first(b.clone(), vec![a.clone(), b.clone(), c.clone()]), several);
+        assert_eq!(with_first(b, vec![a, c]), several);
+    }
+
+    /// Explorer's own Home and Gallery, on the machine this runs on: a row
+    /// given the keyboard is found among the files, before the page hears the
+    /// space bar and after.
+    ///
+    /// Says how it went without naming a file: they are somebody's.
+    #[test]
+    #[ignore = "opens Home and Gallery on the screen"]
+    fn the_pages_say_which_file_has_the_keyboard() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().expect("entering COM");
+        let mut short = Vec::new();
+        for (page, address) in [
+            ("Home", "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"),
+            ("Gallery", "shell:::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}"),
+        ] {
+            let before = folder_windows();
+            let _ = std::process::Command::new("explorer.exe").arg(address).status().expect("starting Explorer");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let window = loop {
+                if let Some(new) = folder_windows().into_iter().find(|(at, _)| !before.iter().any(|(was, _)| was == at)) {
+                    break new;
+                }
+                assert!(std::time::Instant::now() < deadline, "{page} did not open");
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            };
+            // The page is filled a moment after its window is there.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+
+            let front = HWND(window.0 as *mut _);
+            let asked = || -> Option<(usize, usize, std::time::Duration)> {
+                let files = files_of(&folder_view(front)?)?;
+                let items: IShellItemArray = unsafe { files.Items(_SVGIO(SVGIO_ALLVIEW.0 | SVGIO_FLAG_VIEWORDER.0)) }.ok()?;
+                let island = focus_in(front);
+                let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+                let rows = unsafe {
+                    let row = automation
+                        .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ListItemControlTypeId.0))
+                        .ok()?;
+                    automation.ElementFromHandle(front).ok()?.FindAll(TreeScope_Descendants, &row).ok()?
+                };
+                let (mut right, mut tried, mut longest) = (0, 0, std::time::Duration::ZERO);
+                for at in 0..unsafe { rows.Length() }.ok()?.min(12) {
+                    unsafe { rows.GetElement(at).ok()?.SetFocus() }.ok()?;
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    let island = if island.is_invalid() { focus_in(front) } else { island };
+                    let there = text_of(&unsafe { items.GetItemAt(at as u32) }.ok()?, SIGDN_FILESYSPATH).map(PathBuf::from);
+                    for press in [false, true] {
+                        if press {
+                            for (message, bits) in [(WM_KEYDOWN, 0x0039_0001u32), (WM_KEYUP, 0xC039_0001)] {
+                                let _ = unsafe {
+                                    PostMessageW(
+                                        Some(island),
+                                        message,
+                                        windows::Win32::Foundation::WPARAM(0x20),
+                                        windows::Win32::Foundation::LPARAM(bits as isize),
+                                    )
+                                };
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                        }
+                        let started = std::time::Instant::now();
+                        let said = under_the_keyboard(island, &files);
+                        longest = longest.max(started.elapsed());
+                        tried += 1;
+                        right += usize::from(match &there {
+                            Some(path) => said == Under::File(path.clone()),
+                            None => said == Under::Unknown,
+                        });
+                    }
+                }
+                Some((right, tried, longest))
+            };
+            let found = asked();
+            let _ = unsafe { window.1.Quit() };
+            println!("{page}: {found:?}");
+            if !found.is_some_and(|(right, tried, _)| tried > 0 && right == tried) {
+                short.push(page);
+            }
+        }
+        assert!(short.is_empty(), "rows were not matched with their files on {short:?}");
+    }
+
+    /// The folder windows there are, each with what closes it.
+    fn folder_windows() -> Vec<(isize, IWebBrowserApp)> {
+        let windows: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER) }.expect("the shell's windows");
+        let count = unsafe { windows.Count() }.unwrap_or(0);
+        (0..count)
+            .filter_map(|at| {
+                let window: IWebBrowserApp = unsafe { windows.Item(&VARIANT::from(at)) }.ok()?.cast().ok()?;
+                Some((unsafe { window.HWND() }.ok()?.0 as isize, window))
+            })
+            .collect()
     }
 
     /// Click the empty part of a window's title bar, left of its buttons,
