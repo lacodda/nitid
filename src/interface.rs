@@ -63,7 +63,7 @@ pub const STATUS_HEIGHT: f32 = 32.0;
 pub const STRIP_HEIGHT: f32 = 52.0;
 
 /// What the button holding the rest of the toolbar is called.
-const MORE: &str = "The rest of the toolbar";
+pub(crate) const MORE: &str = "The rest of the toolbar";
 
 /// The menu behind that button, by a name of its own rather than one egui
 /// derives from the button: the toolbar asks whether it is open to decide
@@ -721,6 +721,17 @@ impl Interface {
             resident_status: None,
             last: None,
         }
+    }
+
+    /// The interface as it is on every machine alike: in egui's own faces
+    /// rather than the ones this Windows has, and in the palettes as dowel
+    /// draws them whatever this Windows asks for.
+    #[cfg(all(test, windows))]
+    pub(crate) fn alike_everywhere(chrome: Appearance) -> Self {
+        let mut interface = Self::new(chrome);
+        interface.typefaces = crate::typeface::Loading::nothing();
+        crate::theme::apply(&interface.context, crate::theme::Contrast::Standard);
+        interface
     }
 
     pub fn context(&self) -> &egui::Context {
@@ -5252,7 +5263,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn status() -> Status {
+    pub(crate) fn status() -> Status {
         Status {
             name: "photo.jpg".into(),
             position: Some((3, 12)),
@@ -5292,7 +5303,7 @@ pub(crate) mod tests {
     }
 
     /// A status carrying a map of a picture, framed on the part named.
-    fn mapped(visible: (f32, f32, f32, f32)) -> Status {
+    pub(crate) fn mapped(visible: (f32, f32, f32, f32)) -> Status {
         Status {
             thumbnail: Some(Thumbnail {
                 width: 8,
@@ -5465,7 +5476,7 @@ pub(crate) mod tests {
 
     /// A histogram with something in it, so the panel lays out at the height it
     /// really draws at.
-    fn counted_histogram() -> Histogram {
+    pub(crate) fn counted_histogram() -> Histogram {
         let pixels: Vec<u8> = (0..64u32).flat_map(|index| [(index * 4) as u8, 128, 64, 255]).collect();
         Histogram::of(&crate::image_source::DecodedImage {
             width: 8,
@@ -6043,7 +6054,7 @@ pub(crate) mod tests {
     }
 
     /// A status with the metadata a camera writes.
-    fn photographed() -> Status {
+    pub(crate) fn photographed() -> Status {
         let mut status = status();
         status.metadata = Metadata {
             shot: crate::metadata::Shot {
@@ -6111,7 +6122,7 @@ pub(crate) mod tests {
     /// A reading taken from a real picture through a real conversion, so what
     /// the panel paints can be told from the file's own numbers: every pixel is
     /// its own colour, and its display colour is not its file colour.
-    fn converted_reading() -> Reading {
+    pub(crate) fn converted_reading() -> Reading {
         let transform = crate::color::ColorTransform::new(&moxcms::ColorProfile::new_display_p3(), &moxcms::ColorProfile::new_srgb());
         let side = NEIGHBOURHOOD_SIDE as u32;
         let mut pixels = Vec::new();
@@ -6617,7 +6628,7 @@ pub(crate) mod tests {
     }
 
     /// A status with the crop box up, framing `rect` of the window.
-    fn status_cropping(rect: egui::Rect, lossless: Option<Lossless>) -> Status {
+    pub(crate) fn status_cropping(rect: egui::Rect, lossless: Option<Lossless>) -> Status {
         Status {
             crop: Some(CropView {
                 rect,
@@ -7142,6 +7153,13 @@ pub(crate) mod tests {
             focused,
             unfinished,
         }
+    }
+
+    /// The middle of the control called `name`, by what a frame tells a
+    /// screen reader.
+    #[cfg(windows)]
+    pub(crate) fn centre_of(update: &egui::accesskit::TreeUpdate, name: &str) -> Option<egui::Pos2> {
+        told(update).iter().find(|told| told.name == name).map(|told| told.rect.center())
     }
 
     /// The controls of the tree a frame hands to a screen reader.
@@ -8110,7 +8128,7 @@ pub(crate) mod tests {
 
     /// A start screen of `count` folders, the first two with their pictures
     /// made and the rest still waiting.
-    fn start_screen(count: usize) -> Status {
+    pub(crate) fn start_screen(count: usize) -> Status {
         let tiles = (0..count)
             .map(|index| Tile {
                 path: PathBuf::from(format!("/pictures/folder{index}/picture{index}.jpg")),

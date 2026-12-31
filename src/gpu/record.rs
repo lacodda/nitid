@@ -56,7 +56,7 @@ impl Record {
 }
 
 /// The frame's pixels as eight-bit sRGB, top row first.
-fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Vec<u8>> {
+pub(super) fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Vec<u8>> {
     let format = texture.format();
     let pixel = format.block_copy_size(None).context("the frame's format has no size")?;
     // Rows of a copy are padded to a boundary the device names.

@@ -57,6 +57,8 @@ mod isobmff;
 mod jpeg_lossless;
 mod json;
 mod loader;
+#[cfg(all(test, windows))]
+mod looks;
 mod metadata;
 mod minimap;
 mod pattern;

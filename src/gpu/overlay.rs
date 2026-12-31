@@ -73,7 +73,17 @@ const INTERFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrg
 
 impl Overlay {
     pub fn new(device: &wgpu::Device, output: Output, size: (u32, u32)) -> Self {
-        let renderer = egui_wgpu::Renderer::new(device, INTERFACE_FORMAT, egui_wgpu::RendererOptions::default());
+        let renderer = egui_wgpu::Renderer::new(
+            device,
+            INTERFACE_FORMAT,
+            egui_wgpu::RendererOptions {
+                // Noise of half a level against banding, which no eye sees and
+                // no file compresses: the approved pictures in `tests/looks`
+                // are drawn without it, and are a tenth of the size.
+                dithering: !cfg!(test),
+                ..Default::default()
+            },
+        );
 
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nitid interface bindings"),

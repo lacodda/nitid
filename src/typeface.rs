@@ -294,6 +294,12 @@ impl Loading {
         Self(spawned.ok())
     }
 
+    /// Nothing to collect: the interface stays in egui's own faces.
+    #[cfg(all(test, windows))]
+    pub fn nothing() -> Self {
+        Self(None)
+    }
+
     /// Whether the faces have yet to be collected.
     #[cfg(test)]
     pub fn pending(&self) -> bool {

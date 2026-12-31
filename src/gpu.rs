@@ -20,6 +20,8 @@ use crate::tiles::{self, Grid, Span, Tile};
 
 mod overlay;
 mod record;
+#[cfg(all(test, windows))]
+pub(crate) mod stage;
 use crate::view::View;
 pub use overlay::Overlay;
 
@@ -1028,26 +1030,7 @@ impl Renderer {
         let (size, output, display) = (swapchain.size(), swapchain.output, Arc::clone(&swapchain.display));
 
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.pictures.draw_into(&target, size, output, &display, panes);
-
-        // The interface goes into the same encoder, so it and the picture it
-        // sits on reach the screen in one frame rather than as two.
-        let extra = match interface {
-            Some(interface) => interface.layer.draw(
-                &self.pictures.device,
-                &self.pictures.queue,
-                &mut encoder,
-                &target,
-                overlay::Frame {
-                    jobs: interface.jobs,
-                    textures: interface.textures,
-                    pixels_per_point: interface.pixels_per_point,
-                },
-            ),
-            None => Vec::new(),
-        };
-
-        self.pictures.queue.submit(extra.into_iter().chain(std::iter::once(encoder.finish())));
+        self.pictures.compose(&target, size, output, &display, panes, interface);
         if let Some(record) = self.record.as_ref().filter(|_| screen == Screen::Main)
             && let Err(error) = record.take(&self.pictures.device, &self.pictures.queue, &frame.texture)
         {
@@ -1064,6 +1047,40 @@ impl Renderer {
 }
 
 impl Pictures {
+    /// One whole frame, submitted: the pictures, and the interface over them.
+    ///
+    /// Knows nothing of windows, which is what lets a test look at the frame
+    /// a window would be given (`stage`).
+    fn compose(
+        &mut self,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        output: Output,
+        display: &Arc<ColorProfile>,
+        panes: &[Pane<'_>],
+        interface: Option<Painted<'_>>,
+    ) {
+        let mut encoder = self.draw_into(target, size, output, display, panes);
+
+        // The interface goes into the same encoder, so it and the picture it
+        // sits on reach the screen in one frame rather than as two.
+        let extra = match interface {
+            Some(interface) => interface.layer.draw(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                target,
+                overlay::Frame {
+                    jobs: interface.jobs,
+                    textures: interface.textures,
+                    pixels_per_point: interface.pixels_per_point,
+                },
+            ),
+            None => Vec::new(),
+        };
+        self.queue.submit(extra.into_iter().chain(std::iter::once(encoder.finish())));
+    }
+
     /// Everything a picture is drawn with, on `device`, with the uniforms of
     /// pictures to come written for `output` and converted into `primaries`.
     fn new(device: wgpu::Device, queue: wgpu::Queue, wide_textures: bool, output: Output, primaries: Arc<ColorProfile>) -> Self {
