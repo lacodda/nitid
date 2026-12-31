@@ -38,6 +38,7 @@ mod folder;
 mod format;
 mod gpu;
 mod hdr;
+mod held;
 mod histogram;
 // The listener is Windows' alone; the combination itself is read and written
 // everywhere, because the settings that hold it are.

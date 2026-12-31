@@ -109,15 +109,31 @@ fn title_saying(window: HWND, wanted: &str) -> String {
     }
 }
 
-/// Press the space bar on the window: down and up, with its scan code.
+/// What Windows sends of the space bar, with its scan code: it went down, it
+/// is down still, it was let go.
+const SPACE: usize = 0x20;
+const DOWN: isize = 1 | (0x39 << 16);
+const DOWN_STILL: isize = DOWN | (1 << 30);
+const UP: isize = DOWN_STILL | (1 << 31);
+
+/// Press the space bar on the window: down and up.
 fn press_space(window: HWND) {
-    const SPACE: usize = 0x20;
-    let down = 1 | (0x39 << 16);
-    let up = down | (1 << 30) | (1 << 31);
     // SAFETY: posting to a window of a process this test started.
     unsafe {
-        PostMessageW(Some(window), WM_KEYDOWN, WPARAM(SPACE), LPARAM(down as isize)).expect("posting the key");
-        PostMessageW(Some(window), WM_KEYUP, WPARAM(SPACE), LPARAM(up as isize)).expect("posting the key");
+        PostMessageW(Some(window), WM_KEYDOWN, WPARAM(SPACE), LPARAM(DOWN)).expect("posting the key");
+        PostMessageW(Some(window), WM_KEYUP, WPARAM(SPACE), LPARAM(UP)).expect("posting the key");
+    }
+}
+
+/// The space bar still down from before the window was there, repeating, and
+/// then let go.
+fn let_go_of_space(window: HWND) {
+    // SAFETY: as above.
+    unsafe {
+        for _ in 0..5 {
+            PostMessageW(Some(window), WM_KEYDOWN, WPARAM(SPACE), LPARAM(DOWN_STILL)).expect("posting the key");
+        }
+        PostMessageW(Some(window), WM_KEYUP, WPARAM(SPACE), LPARAM(UP)).expect("posting the key");
     }
 }
 
@@ -238,6 +254,37 @@ fn the_space_bar_closes_the_window_a_look_opened() {
     press_space(window);
     let status = ends_within(&mut running.0, PATIENCE).expect("the space bar did not end the look");
     assert!(status.success(), "the viewer ended badly: {status:?}");
+}
+
+/// The press that asked for a look is still down when the window comes up, and
+/// Windows repeats it there until the finger lifts. That ends nothing: a look
+/// closed by the press that opened it is a window that flashes.
+#[test]
+fn the_press_that_asked_for_a_look_does_not_end_it() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let data = tempfile::tempdir().expect("a place for settings");
+    let looked_at = folder.path().join("a.png");
+    picture(&looked_at, 90);
+    picture(&folder.path().join("b.png"), 160);
+
+    let id = instance_id("held");
+    let mut running = Running(
+        viewer(data.path(), &id, &["--peek".as_ref(), looked_at.as_os_str()])
+            .spawn()
+            .expect("starting the viewer"),
+    );
+    let window = window_once_up(running.0.id());
+    title_saying(window, "a.png — 1 of 2");
+
+    let_go_of_space(window);
+    assert!(
+        ends_within(&mut running.0, Duration::from_secs(1)).is_none(),
+        "the press that asked for the look ended it"
+    );
+    assert!(title(window).starts_with("a.png"), "it walked the folder instead: {:?}", title(window));
+
+    press_space(window);
+    ends_within(&mut running.0, PATIENCE).expect("the space bar pressed again did not end the look");
 }
 
 /// A look at a window that was already open does not close it — it was the

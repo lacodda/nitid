@@ -638,6 +638,9 @@ struct App {
     /// Which setting `hotkey` was last made from — `None` until the first
     /// time — so a change in the settings is acted on once.
     hotkey_for: Option<Option<crate::hotkey::Hotkey>>,
+    /// Which keys are down, and which of them were pressed here rather than
+    /// before the window had the keyboard (see `held`).
+    held: crate::held::Held,
     /// The window is a look from Explorer's space bar, which the space bar
     /// ends. `None` for every other window, and for this one once it has been
     /// handed a file another way.
@@ -747,6 +750,7 @@ impl App {
             pictured: HashMap::new(),
             hotkey: None,
             hotkey_for: None,
+            held: crate::held::Held::default(),
             #[cfg(windows)]
             peek: None,
             #[cfg(windows)]
@@ -2246,10 +2250,18 @@ impl App {
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             // Keys pressed with the television in front — someone clicked it —
             // do what they do at the laptop.
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => self.key_pressed(&event, event_loop),
-            WindowEvent::KeyboardInput { event, .. } if is_loupe(&latin_key(&event.logical_key, &event.physical_key, self.modifiers.shift_key())) => {
-                self.release_loupe()
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } if event.state.is_pressed() => {
+                if self.held.press(event.physical_key, is_synthetic, event.repeat) {
+                    self.key_pressed(&event, event_loop);
+                }
             }
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.held.release(event.physical_key);
+                if is_loupe(&latin_key(&event.logical_key, &event.physical_key, self.modifiers.shift_key())) {
+                    self.release_loupe();
+                }
+            }
+            WindowEvent::Focused(false) => self.held.forget(),
             _ => {}
         }
     }
@@ -6931,7 +6943,10 @@ impl ApplicationHandler<Event> for App {
 
             // A key let go while another window is in front sends its release
             // there, so the loupe would stay down with nothing holding it.
-            WindowEvent::Focused(false) => self.release_loupe(),
+            WindowEvent::Focused(false) => {
+                self.held.forget();
+                self.release_loupe();
+            }
 
             // Dragged onto a monitor with different scaling: the surface size
             // follows in a `Resized` event, but the framing must be redone
@@ -6946,14 +6961,21 @@ impl ApplicationHandler<Event> for App {
 
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
 
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() && !claimed => self.key_pressed(&event, event_loop),
+            // A press egui claimed is still a press that began here, so it is
+            // counted before it is left to egui.
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } if event.state.is_pressed() => {
+                if self.held.press(event.physical_key, is_synthetic, event.repeat) && !claimed {
+                    self.key_pressed(&event, event_loop);
+                }
+            }
 
             // The loupe is the one key that does something on the way up: it
             // is held rather than toggled, so the release is what gives the
             // framing back. It is answered even when egui claimed the press —
             // a release swallowed by a panel that opened mid-press would leave
             // the picture stuck at 100% with nothing holding it there.
-            WindowEvent::KeyboardInput { event, .. } if !event.state.is_pressed() => {
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.held.release(event.physical_key);
                 if is_loupe(&latin_key(&event.logical_key, &event.physical_key, self.modifiers.shift_key())) {
                     self.release_loupe();
                 }
