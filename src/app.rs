@@ -6716,6 +6716,15 @@ impl ApplicationHandler<Event> for App {
             self.request_redraw();
         }
 
+        // A toast has a step of its fade to draw, or is over and has to go.
+        // Up to v0.52 the loop woke for this and asked for nothing, and the
+        // message stayed up until something else had the window drawn.
+        if self.toast_deadline.is_some_and(|due| Instant::now() >= due) {
+            self.toast_deadline = None;
+            self.wants_frame = true;
+            self.request_redraw();
+        }
+
         // The idle gate's window has run out: quit so it can read what the
         // still picture cost. Checked here because this is where the loop
         // passes each time it settles, whether or not anything happened.

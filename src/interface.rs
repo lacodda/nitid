@@ -45,6 +45,9 @@ const TOAST_LIFETIME: Duration = Duration::from_millis(2600);
 /// How long the fade at the end of that takes.
 const TOAST_FADE: Duration = Duration::from_millis(400);
 
+/// How often the fade is drawn.
+const FADE_STEP: Duration = Duration::from_millis(16);
+
 /// How near the top of the window the pointer has to come for the toolbar to
 /// appear, in logical points.
 ///
@@ -453,6 +456,13 @@ impl Toast {
         const A_CHARACTER: Duration = Duration::from_millis(50);
         let more = self.text.chars().count().saturating_sub(AT_A_GLANCE);
         TOAST_LIFETIME + A_CHARACTER * u32::try_from(more.min(200)).unwrap_or(0)
+    }
+
+    /// When it will look different from how it looks now: as the fade begins,
+    /// at every step of it, and when it is over.
+    fn next_change(&self, now: Instant) -> Instant {
+        let over = self.raised + self.lifetime();
+        (over - TOAST_FADE).max(now + FADE_STEP).min(over)
     }
 
     /// How opaque this toast is now, or `None` once it is finished.
@@ -1193,7 +1203,7 @@ impl Interface {
     /// toast is actually up: the fade has to be drawn to be seen.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         self.toasts.retain(|toast| toast.opacity(now).is_some());
-        self.toasts.iter().map(|toast| toast.raised + toast.lifetime()).min()
+        self.toasts.iter().map(|toast| toast.next_change(now)).min()
     }
 
     /// Lay out one frame, and report what was asked of it.
@@ -5962,7 +5972,14 @@ pub(crate) mod tests {
         interface.toast("path copied", now);
         let due = interface.tick(now).expect("a live toast asks for a frame");
         assert!(due > now, "the deadline is in the past, so the loop would spin");
-        assert!(due <= now + TOAST_LIFETIME);
+        assert_eq!(due, now + TOAST_LIFETIME - TOAST_FADE, "nothing changes before the fade begins");
+
+        // The fade is steps, and the last of them is the end: a frame asked
+        // for any later would leave the message up until something else drew.
+        let fading = now + TOAST_LIFETIME - TOAST_FADE / 2;
+        assert_eq!(interface.tick(fading), Some(fading + FADE_STEP));
+        let last = now + TOAST_LIFETIME - FADE_STEP / 2;
+        assert_eq!(interface.tick(last), Some(now + TOAST_LIFETIME));
 
         // Once it has expired it is dropped, and nothing asks again.
         assert_eq!(interface.tick(now + TOAST_LIFETIME), None, "a finished toast still asked to be woken");
