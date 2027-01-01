@@ -204,6 +204,28 @@ impl Viewer {
         found
     }
 
+    /// Everything the window says to a screen reader, in its order: what a
+    /// failure on a machine nobody is at has to show for itself.
+    pub fn words(&self) -> Vec<String> {
+        // SAFETY: as in `find`.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let found = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).and_then(|automation: IUIAutomation| {
+                automation
+                    .ElementFromHandle(self.window)?
+                    .FindAll(TreeScope_Descendants, &automation.CreateTrueCondition()?)
+            });
+            let Ok(found) = found else {
+                return Vec::new();
+            };
+            (0..found.Length().unwrap_or(0))
+                .filter_map(|index| found.GetElement(index).and_then(|element| element.CurrentName()).ok())
+                .map(|name| name.to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        }
+    }
+
     fn find(&self, name: &str) -> Option<Vec<POINT>> {
         // SAFETY: asking for what COM needs once a thread; asked again, it
         // says so and does nothing.
@@ -293,8 +315,9 @@ impl Viewer {
             }
             assert!(
                 Instant::now() < deadline,
-                "the window never showed it; last seen: {last:?}, titled {:?}",
-                self.title()
+                "the window never showed it; last seen: {last:?}, titled {:?}, saying {:?}",
+                self.title(),
+                self.words()
             );
             std::thread::sleep(Duration::from_millis(100));
         }
