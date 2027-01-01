@@ -69,7 +69,7 @@ what became of each:
 ```
 $ nitid status
 nitid is in the background, and Space in Explorer shows the picture. It started 3 hours ago.
-This is v0.52.0, the latest 2 hours ago.
+This is v0.52.1, the latest 2 hours ago.
 
 The last presses of Space in Explorer:
   a moment ago   no file was selected

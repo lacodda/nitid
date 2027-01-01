@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.52.1] - 2027-01-01
+
+### Bug Fixes
+- Fit the picture beside a bar that is set to stay
+- Take a message away when its time is up
+
+### Testing
+- Say what the window says when a frame never comes
+
 ## [0.52.0] - 2027-01-01
 
 ### Bug Fixes
