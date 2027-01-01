@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.52.0] - 2027-01-01
+
+### Bug Fixes
+- Take zbus 5.19.3 for RUSTSEC-2026-0752
+
+### Features
+- Give each format a file type with its own icon
+
+### Testing
+- Leave nothing running after the install tests
+- Wait for the resident before taking nitid away
+
 ## [0.51.0] - 2026-12-31
 
 ### Bug Fixes
