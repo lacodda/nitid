@@ -95,6 +95,17 @@ impl Machine {
     }
 }
 
+/// Nothing of it outlives the test: an install starts nitid in the background,
+/// and a test that does not uninstall would leave it running for good.
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if self.program().exists() {
+            let _ = self.command(Path::new(env!("CARGO_BIN_EXE_nitid"))).arg("uninstall").output();
+        }
+        let _ = CURRENT_USER.remove_tree(self.hive());
+    }
+}
+
 fn text(output: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
 }
