@@ -396,7 +396,7 @@ fn plant_what_is_not_ours(hive: &str) {
             r"{hive}\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.jpg\UserChoiceLatest\ProgId"
         ))
         .expect("a choice");
-    choice.set_string("ProgId", "lacodda.nitid.image").expect("the choice");
+    choice.set_string("ProgId", "lacodda.nitid.jpg").expect("the choice");
     choice.set_string("Hash", "signed by windows").expect("its signature");
     CURRENT_USER
         .create(format!(r"{hive}\Software\Classes\.jpg\OpenWithProgids"))
@@ -449,6 +449,84 @@ fn an_update_replaces_the_program_and_nothing_else() {
     assert!(again.status.success(), "{}", said(&again));
     assert!(said(&again).contains("is the latest"), "{}", said(&again));
     assert_eq!(stand.feed.archive_asks.load(Ordering::SeqCst), asks, "an up-to-date copy downloaded something");
+}
+
+/// From a copy that had one type for every format, which is every copy up to
+/// v0.51. Whoever chose nitid there chose it by that name, so the name goes on
+/// opening their pictures; and the formats' own types are what is offered from
+/// now on.
+#[test]
+fn an_update_keeps_a_choice_made_when_every_format_was_one_type() {
+    let stand = Stand::new("onetype");
+    stand.settings("updates = off\n");
+    plant_what_is_not_ours(&stand.hive());
+    stand.install_old();
+
+    // As v0.51 left it.
+    const ONE: &str = "lacodda.nitid.image";
+    let hive = CURRENT_USER.create(stand.hive()).expect("the stand's registry");
+    let program = stand.installed().join("nitidw.exe");
+    let set = |key: &str, name: &str, value: &str| hive.create(key).and_then(|key| key.set_string(name, value)).expect("planting");
+    set(&format!(r"Software\Classes\{ONE}"), "", "Image");
+    set(&format!(r"Software\Classes\{ONE}\DefaultIcon"), "", &format!("\"{}\",0", program.display()));
+    set(
+        &format!(r"Software\Classes\{ONE}\shell\open\command"),
+        "",
+        &format!("\"{}\" \"%1\"", program.display()),
+    );
+    for (extension, progid) in [("jpg", "lacodda.nitid.jpg"), ("png", "lacodda.nitid.png")] {
+        hive.remove_tree(format!(r"Software\Classes\{progid}")).expect("the new type");
+        let list = format!(r"Software\Classes\.{extension}\OpenWithProgids");
+        hive.options()
+            .read()
+            .write()
+            .open(&list)
+            .and_then(|key| key.remove_value(progid))
+            .expect("the new entry");
+        set(&list, ONE, "");
+        set(r"Software\lacodda\nitid\Capabilities\FileAssociations", &format!(".{extension}"), ONE);
+    }
+    let choice = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.jpg\UserChoiceLatest";
+    set(&format!(r"{choice}\ProgId"), "ProgId", ONE);
+    let before = dump(&format!(r"{}\{choice}", stand.hive()));
+
+    stand.feed.offer(VERSION, zip_of(&pair_with(b"")));
+    let output = stand.update();
+    assert!(output.status.success(), "update failed: {}", said(&output));
+
+    let value = |key: &str, name: &str| hive.open(key).and_then(|key| key.get_string(name)).ok();
+    assert_eq!(dump(&format!(r"{}\{choice}", stand.hive())), before, "the person's choice was touched");
+    let command = value(&format!(r"Software\Classes\{ONE}\shell\open\command"), "").expect("the type they chose is gone");
+    let named = PathBuf::from(command.trim_start_matches('"').split('"').next().expect("a path"));
+    assert_eq!(
+        named.canonicalize().expect("it names no program"),
+        program.canonicalize().expect("the program"),
+        "{command}"
+    );
+    // Text, not a path: paths are equal however they are spelt, and here the
+    // spelling is the point.
+    assert!(
+        !command.contains(&program.display().to_string()),
+        "Windows would take the two for one program: {command}"
+    );
+    assert!(command.ends_with(r#" "%1""#), "{command}");
+
+    for (extension, progid) in [("jpg", "lacodda.nitid.jpg"), ("png", "lacodda.nitid.png")] {
+        let list = format!(r"Software\Classes\.{extension}\OpenWithProgids");
+        assert!(value(&list, progid).is_some(), ".{extension} is not offered its own type");
+        assert!(
+            value(&list, ONE).is_none(),
+            ".{extension} is offered the old type still, and Windows takes the first"
+        );
+        assert_eq!(
+            value(r"Software\lacodda\nitid\Capabilities\FileAssociations", &format!(".{extension}")).as_deref(),
+            Some(progid)
+        );
+    }
+    assert!(
+        value(r"Software\Classes\.jpg\OpenWithProgids", "Another.Program").is_some(),
+        "another program's entry went with it"
+    );
 }
 
 /// A copy from before there were thumbnails takes two files out of the release
@@ -959,7 +1037,7 @@ fn a_tagged_install_stays_in_its_corner() {
     let stand = Stand::new("corner");
     stand.settings("updates = off\n");
 
-    let real = r"Software\Classes\lacodda.nitid.image\shell\open\command";
+    let real = r"Software\Classes\lacodda.nitid.jpg\shell\open\command";
     let before = CURRENT_USER.open(real).and_then(|key| key.get_string(""));
 
     stand.install_this_build();

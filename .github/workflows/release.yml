@@ -157,7 +157,7 @@ jobs:
           $version = $env:TAG.TrimStart("v")
           $said = & (Join-Path $dir "nitid.exe") --version
           if ($said -ne "nitid $version") { throw "the installed copy says '$said'" }
-          if (-not (Test-Path "HKCU:\Software\Classes\lacodda.nitid.image")) { throw "nitid is not registered for pictures" }
+          if (-not ((Get-Item "HKCU:\Software\Classes\.jpg\OpenWithProgids").Property -like "lacodda.nitid.*")) { throw "nitid is not registered for pictures" }
           if (-not (Test-Path "HKCU:\Software\Classes\Directory\shell\nitid\command")) { throw "folders have no 'Open with nitid'" }
           $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").nitid
           if ($run -notlike "*nitidw.exe*--resident") { throw "the sign-in entry is '$run'" }
@@ -241,7 +241,7 @@ jobs:
           Expand-Archive $archive -DestinationPath unpacked
           $installed = (Get-FileHash $exe -Algorithm SHA256).Hash
           if ($installed -ne (Get-FileHash unpacked\nitid.exe -Algorithm SHA256).Hash) { throw "what the update left is not the draft's nitid.exe" }
-          if (-not (Test-Path "HKCU:\Software\Classes\lacodda.nitid.image")) { throw "the update lost the registration" }
+          if (-not ((Get-Item "HKCU:\Software\Classes\.jpg\OpenWithProgids").Property -like "lacodda.nitid.*")) { throw "the update lost the registration" }
           # The release before may have had no thumbnails to keep: they come
           # inside the two programs an update takes.
           $dll = Join-Path $env:LOCALAPPDATA "Programs\nitid\nitid_thumbs.dll"

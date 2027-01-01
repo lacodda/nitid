@@ -44,7 +44,8 @@ Windows keeps the choice of default application to itself: no program is
 allowed to seize a file type. After installing, nitid appears under **Open
 with** — right-click an image, choose *Open with* → *Choose another app*, pick
 nitid and tick *Always use this app*. It also shows up in *Settings → Apps →
-Default apps*.
+Default apps*. A format you choose it for gets
+[an icon of its own](/nitid/guides/working-from-explorer/#icons).
 
 `nitid uninstall` stops nitid in the background and removes the files, the
 registration, the folder menu, the thumbnails, the sign-in entry, the `PATH`

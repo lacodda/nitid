@@ -5,7 +5,9 @@
 //    sizes, the plated mark above them — so Explorer, the taskbar and the
 //    titlebar each get the one that reads at their size. See `src/icon.rs`,
 //    which holds that rule with a test; `lyrn assets` draws the container
-//    from the masters in `assets/`.
+//    from the masters in `assets/`. Beside it goes an icon for each format
+//    nitid opens, under the numbers of `src/install/file_icons.rs`: that is
+//    what Explorer draws for a file (ADR 0066).
 //
 // 2. Compiles the thumbnail DLL, `src/thumbs/provider.rs`, for the program to
 //    carry inside itself and put beside itself when it installs. Inside,
@@ -21,6 +23,11 @@
 // constants. dowel now publishes them as Rust itself, and `src/theme.rs`
 // includes that file as it is (ADR 0052).
 use std::path::Path;
+
+// About the host, as the use of it below is.
+#[cfg(windows)]
+#[path = "src/install/file_icons.rs"]
+mod file_icons;
 
 /// The libraries of Windows the program is linked against and may never call.
 ///
@@ -77,10 +84,15 @@ fn main() {
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=assets/icon.ico");
-        winresource::WindowsResource::new()
-            .set_icon("assets/icon.ico")
-            .compile()
-            .expect("failed to embed the Windows resources");
+        println!("cargo:rerun-if-changed=src/install/file_icons.rs");
+        let mut resources = winresource::WindowsResource::new();
+        resources.set_icon("assets/icon.ico");
+        for (name, number) in file_icons::FILE_ICONS {
+            let picture = format!("assets/file-icons/{name}.ico");
+            println!("cargo:rerun-if-changed={picture}");
+            resources.set_icon_with_id(&picture, &number.to_string());
+        }
+        resources.compile().expect("failed to embed the Windows resources");
     }
 
     let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR for a build script");

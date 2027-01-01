@@ -21,11 +21,8 @@ use windows_registry::{CURRENT_USER, Key, Type};
 
 use crate::image_source::supported_extensions;
 
-/// The ProgID under which nitid registers its file types.
-///
-/// The vendor prefix is the convention that keeps ProgIDs from colliding
-/// across applications that happen to share a name.
-const PROGID: &str = "lacodda.nitid.image";
+mod file_icons;
+mod kinds;
 
 /// Where `Open with` and the default-apps page read the application from.
 ///
@@ -261,6 +258,14 @@ pub fn install() -> Result<PathBuf> {
     crate::console::say!("of default application for you: right-click an image, choose");
     crate::console::say!("\"Open with\" > \"Choose another app\", pick nitid and tick");
     crate::console::say!("\"Always use this app\". Settings > Apps > Default apps works too.");
+
+    let before = hive().map(|hive| chosen_before(&hive)).unwrap_or_default();
+    if !before.is_empty() {
+        crate::console::say!();
+        crate::console::say!("Each format has an icon of its own now. You chose nitid before they");
+        crate::console::say!("did, so these keep the one icon until you choose it again, the same");
+        crate::console::say!("way: {}", before.join(", "));
+    }
 
     Ok(target_dir)
 }
@@ -934,21 +939,29 @@ impl Writer {
 /// **Nothing here touches what a person chose.** The default program for a type
 /// lives under `FileExts\.ext\UserChoiceLatest`, signed by Windows against the
 /// ProgID's name; it depends on nothing below but that name, which never
-/// changes, so choosing nitid survives every update. Other programs' entries in
-/// `OpenWithProgids` are theirs. A gate compares the whole hive across an update
-/// to hold this.
+/// changes and is never taken away, so choosing nitid survives every update.
+/// Other programs' entries in `OpenWithProgids` are theirs. A gate compares the
+/// whole hive across an update to hold this.
 fn register(exe: &Path, asked: Asked) -> Result<()> {
     let exe = exe.to_string_lossy().to_string();
     let open_command = format!("\"{exe}\" \"%1\"");
     let icon = format!("\"{exe}\",0");
     let mut writer = Writer::new()?;
 
-    // The ProgID: what the shell shows and how it launches us.
-    let progid = format!(r"Software\Classes\{PROGID}");
-    writer.set(&progid, "", "Image")?;
-    writer.set(&progid, "FriendlyTypeName", "Image")?;
-    writer.set(&format!(r"{progid}\DefaultIcon"), "", &icon)?;
-    writer.set(&format!(r"{progid}\shell\open\command"), "", &open_command)?;
+    // A ProgID for each format: what the shell calls the file, what it draws
+    // for it, and how it launches us.
+    for kind in kinds::all() {
+        let progid = format!(r"Software\Classes\{}", kind.progid);
+        let drawn = kind.icon_in(Path::new(&exe));
+        writer.set(&progid, "", &kind.title)?;
+        writer.set(&progid, "FriendlyTypeName", &kind.title)?;
+        writer.set(&format!(r"{progid}\DefaultIcon"), "", &drawn)?;
+        // The small one in the corner of a thumbnail. Unsaid, Windows puts the
+        // program's there, which is the same for every format.
+        writer.set(&progid, "TypeOverlay", &drawn)?;
+        writer.set(&format!(r"{progid}\shell\open\command"), "", &open_command)?;
+    }
+    keep_earlier_choices(&mut writer, Path::new(&exe))?;
 
     // The application entry: this is what "Open with" lists.
     writer.set(APPLICATION_KEY, "FriendlyAppName", "nitid")?;
@@ -958,15 +971,15 @@ fn register(exe: &Path, asked: Asked) -> Result<()> {
     writer.set(CAPABILITIES_KEY, "ApplicationName", "nitid")?;
     writer.set(CAPABILITIES_KEY, "ApplicationDescription", "A fast image viewer with honest color")?;
 
-    for extension in supported_extensions() {
+    for (kind, extension) in kinds::all().flat_map(|kind| kind.extensions.iter().map(move |extension| (kind.progid.clone(), extension))) {
         let dotted = format!(".{extension}");
 
         // Offer nitid for the type without seizing it: `OpenWithProgids` adds
         // an entry to the "Open with" list, whereas writing the key's default
         // value would claim the type outright.
-        writer.set(&format!(r"Software\Classes\{dotted}\OpenWithProgids"), PROGID, "")?;
+        writer.set(&format!(r"Software\Classes\{dotted}\OpenWithProgids"), &kind, "")?;
 
-        writer.set(&format!(r"{CAPABILITIES_KEY}\FileAssociations"), &dotted, PROGID)?;
+        writer.set(&format!(r"{CAPABILITIES_KEY}\FileAssociations"), &dotted, &kind)?;
         // An empty string is the documented value here; the name is the point.
         writer.set(&format!(r"{APPLICATION_KEY}\SupportedTypes"), &dotted, "")?;
     }
@@ -994,6 +1007,73 @@ fn register(exe: &Path, asked: Asked) -> Result<()> {
     Ok(())
 }
 
+/// Keep the type everything went by up to v0.51, where there is one.
+///
+/// Windows holds a person's choice against the name of the type, so this one
+/// goes on opening their pictures, with the program's icon as before. Two things
+/// about it change, and both are so that nitid can be chosen again and the
+/// format's own icon come with it:
+///
+/// - It leaves the types' lists. Of two entries for one program Windows offers
+///   the first, and the first is the older.
+/// - Its command spells the program's path another way. Windows takes two
+///   entries with the same path for one program, and shows the one in force:
+///   nitid would be on the list once, as the type it already is. Spelt apart
+///   they are two, and the name says which is which.
+///
+/// A machine that never had it does not get it.
+fn keep_earlier_choices(writer: &mut Writer, exe: &Path) -> Result<()> {
+    let before = format!(r"Software\Classes\{}", kinds::BEFORE);
+    if writer.hive.open(&before).is_err() {
+        return Ok(());
+    }
+    for extension in supported_extensions() {
+        writer.changed |= leave_the_list(&writer.hive, extension, kinds::BEFORE)?;
+    }
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) else {
+        bail!("{} is not a program in a directory", exe.display());
+    };
+    let spelt_apart = format!("\"{}\\.\\{}\" \"%1\"", dir.display(), name.display());
+    writer.set(&format!(r"{before}\shell\open\command"), "", &spelt_apart)?;
+    writer.set(&format!(r"{before}\Application"), "ApplicationName", "nitid (one icon for every format)")
+}
+
+/// Take one of nitid's types off an extension's "Open with" list. Says whether
+/// it was there.
+fn leave_the_list(hive: &Key, extension: &str, progid: &str) -> Result<bool> {
+    let path = format!(r"Software\Classes\.{extension}\OpenWithProgids");
+    // Removing a value needs write access; the plain `open` is read-only, and
+    // asking for less than the operation needs fails with a bare "access
+    // denied" that looks like a permissions problem.
+    let Ok(key) = hive.options().read().write().open(&path) else {
+        // No such key means nothing of ours is registered there.
+        return Ok(false);
+    };
+    // A value that was never written is not a failure to report.
+    if key.get_type(progid).is_err() {
+        return Ok(false);
+    }
+    key.remove_value(progid).with_context(|| format!("taking {progid} off {path}"))?;
+    Ok(true)
+}
+
+/// Which extensions a person chose nitid for while every format was one type.
+///
+/// Windows keeps the choice in one of two places, the newer first; read and
+/// never written.
+fn chosen_before(hive: &Key) -> Vec<&'static str> {
+    let chosen = |extension: &str| {
+        let kept = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{extension}");
+        [r"UserChoiceLatest\ProgId", "UserChoice"]
+            .iter()
+            .find_map(|place| hive.open(format!(r"{kept}\{place}")).and_then(|key| key.get_string("ProgId")).ok())
+    };
+    supported_extensions()
+        .into_iter()
+        .filter(|extension| chosen(extension).is_some_and(|progid| progid == kinds::BEFORE))
+        .collect()
+}
+
 /// Tell Explorer the registration changed.
 ///
 /// Without it a window already open keeps the menu and the icons it read
@@ -1017,30 +1097,22 @@ fn unregister() -> Result<()> {
     // An install upgraded from an older version may still carry its keys.
     remove_legacy_keys()?;
 
+    let types: Vec<String> = kinds::all().map(|kind| kind.progid).chain([kinds::BEFORE.to_string()]).collect();
     for extension in supported_extensions() {
-        let path = format!(r"Software\Classes\.{extension}\OpenWithProgids");
-        // Removing a value needs write access; the plain `open` is read-only,
-        // and asking for less than the operation needs fails with a bare
-        // "access denied" that looks like a permissions problem.
-        let Ok(key) = hive.options().read().write().open(&path) else {
-            // No such key means nothing of ours is registered there.
-            continue;
-        };
-        // A value that was never written is not a failure to report.
-        if key.get_type(PROGID).is_ok()
-            && let Err(error) = key.remove_value(PROGID)
-        {
-            failures.push(format!("{path}: {error}"));
+        for progid in &types {
+            if let Err(error) = leave_the_list(&hive, extension, progid) {
+                failures.push(format!("{error:#}"));
+            }
         }
     }
 
-    let trees = [
-        format!(r"Software\Classes\{PROGID}"),
+    let mut trees: Vec<String> = types.iter().map(|progid| format!(r"Software\Classes\{progid}")).collect();
+    trees.extend([
         APPLICATION_KEY.to_string(),
         r"Software\lacodda\nitid".to_string(),
         FOLDER_VERBS[0].key.to_string(),
         FOLDER_VERBS[1].key.to_string(),
-    ];
+    ]);
     for tree in trees {
         if hive.open(&tree).is_ok()
             && let Err(error) = hive.remove_tree(&tree)

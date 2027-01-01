@@ -72,9 +72,10 @@ difference, not the function.
   them on screen - the screenshot you just took.
 - **A glance from Explorer.** `Space` on a picture selected in Explorer puts
   it on screen and `Space` again puts it away; *Open with nitid* on a folder
-  walks it from the first picture; and JPEG XL, HEIC, AVIF and SVG get
-  thumbnails on a machine without their codecs, read in the sandbox. A second
-  picture opened goes to the window already open.
+  walks it from the first picture; each format nitid opens has an icon of its
+  own; and JPEG XL, HEIC, AVIF and SVG get thumbnails on a machine without their
+  codecs, read in the sandbox. A second picture opened goes to the window already
+  open.
 - **Nothing about you leaves the machine.** Once a day nitid asks GitHub whether
   there is a newer release and installs it in the background - switch that off
   in Settings and it asks nobody anything. The process that decodes the heavy

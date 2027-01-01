@@ -1,6 +1,6 @@
 ---
 title: Working from Explorer
-description: Space on a picture in Explorer puts it on screen and Space again puts it away; "Open with nitid" on a folder walks its pictures; and the formats Windows cannot draw have thumbnails.
+description: Space on a picture in Explorer puts it on screen and Space again puts it away; "Open with nitid" on a folder walks its pictures; each format has an icon of its own; and the formats Windows cannot draw have thumbnails.
 ---
 
 Most pictures are found in Explorer before they are looked at, so nitid meets
@@ -102,6 +102,24 @@ a folder takes it over:
 ```
 nitid D:\Photos\2026-10-28
 ```
+
+## Icons
+
+A picture that opens in nitid has the icon of its format - PNG, JPEG, WebP, HEIC,
+AVIF, JPEG XL, TIFF, BMP, GIF or SVG - in Explorer, on the desktop and in the
+*Open* and *Save* boxes of other programs. From medium icons up the format is
+written on it, and the *Type* column says it too, so a folder can be sorted by
+it. On a thumbnail the same icon is the small one in the corner.
+
+Windows draws a file with the icon of the program you chose for it. A format
+something else opens keeps that program's icon until you
+[choose nitid](/nitid/getting-started/) for it.
+
+If you chose nitid for a format in v0.51 or earlier, its files open as before and
+keep nitid's own icon, one for every format. To get the new ones, choose it
+again: right-click a picture, *Open with* → *Choose another app*, pick the entry
+called just **nitid** and press *Always*. The other one, *nitid (one icon for
+every format)*, is the choice you already have. Once for each format.
 
 ## Thumbnails
 

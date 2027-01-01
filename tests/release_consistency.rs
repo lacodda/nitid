@@ -235,9 +235,12 @@ fn a_release_is_rehearsed_before_it_is_published() {
 /// the tag. A key renamed in the program alone would fail it there.
 #[test]
 fn the_rehearsal_asks_for_what_an_install_writes() {
-    let program = read("src/install.rs");
+    let program = read("src/install.rs") + &read("src/install/kinds.rs");
     let written = [
-        (r#"const PROGID: &str = "lacodda.nitid.image";"#, r"HKCU:\Software\Classes\lacodda.nitid.image"),
+        (
+            r#"const PREFIX: &str = "lacodda.nitid.";"#,
+            r#"(Get-Item "HKCU:\Software\Classes\.jpg\OpenWithProgids").Property -like "lacodda.nitid.*""#,
+        ),
         (
             r#"key: r"Software\Classes\Directory\shell\nitid""#,
             r"HKCU:\Software\Classes\Directory\shell\nitid\command",
@@ -247,14 +250,14 @@ fn the_rehearsal_asks_for_what_an_install_writes() {
     for name in ["release.yml", "install.yml"] {
         let workflow = read(&format!(".github/workflows/{name}"));
         for (source, asked) in written {
-            assert!(program.contains(source), "src/install.rs no longer has `{source}`");
+            assert!(program.contains(source), "the installer no longer has `{source}`");
             assert!(workflow.contains(asked), "{name} does not look for `{asked}`");
         }
     }
 }
 
-/// And for the thumbnails: the DLL by its name, the class by its number, and
-/// Windows itself by the script that asks it - on the machine a release is
+/// And for the thumbnails and the formats' icons: the DLL by its name, the class
+/// by its number, and Windows itself by the scripts that ask it - on the machine a release is
 /// rehearsed on and, before that, on every push.
 #[test]
 fn the_rehearsal_asks_windows_for_a_thumbnail() {
@@ -266,7 +269,13 @@ fn the_rehearsal_asks_windows_for_a_thumbnail() {
         );
     }
     let as_a_person = read(".github/scripts/thumbnails-as-a-person.ps1");
-    for needed in [r"tools\check-thumbnails.ps1", r"src\thumbs\samples.rs", "nitid_thumbs.dll"] {
+    for needed in [
+        r"tools\check-thumbnails.ps1",
+        r"src\thumbs\samples.rs",
+        "nitid_thumbs.dll",
+        r#"& "$stand\tools\check-file-icons.ps1""#,
+        r"src\install\file_icons.rs",
+    ] {
         assert!(as_a_person.contains(needed), "the person asks without `{needed}`");
     }
     let release = read(".github/workflows/release.yml");

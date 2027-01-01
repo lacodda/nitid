@@ -55,7 +55,9 @@ status` says whether it is.
 An update replaces the program and nothing that is yours.
 
 - **Your default programs.** If you chose nitid for a file type, it stays chosen.
-  That choice belongs to Windows and an update does not touch it.
+  That choice belongs to Windows and an update does not touch it. One made in
+  v0.51 or earlier keeps the icon it came with, too, until you
+  [choose again](/nitid/guides/working-from-explorer/#icons).
 - **Anything you took away.** A desktop shortcut you deleted, the `PATH` entry
   you removed and the sign-in entry you took out all stay gone. Running the
   [install script](/nitid/getting-started/) again is what puts them back.

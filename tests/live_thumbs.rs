@@ -523,7 +523,7 @@ fn explorer_comes_to_nitid_only_for_what_nobody_else_draws() {
     assert_eq!(machine.handler("jxl"), None, "Windows draws it now and it was not given back");
     assert_eq!(machine.handler("avif"), Some(ours()));
     assert!(
-        machine.value(r".jxl\OpenWithProgids", "lacodda.nitid.image").is_some(),
+        machine.value(r".jxl\OpenWithProgids", "lacodda.nitid.jxl").is_some(),
         "giving the thumbnails back took more with it"
     );
 

@@ -1,5 +1,5 @@
-# Install nitid as an ordinary person would have it, ask Windows for thumbnails,
-# and uninstall it again.
+# Install nitid as an ordinary person would have it, ask Windows for thumbnails
+# and for the icon of each format, and uninstall it again.
 #
 #   .github/scripts/thumbnails-as-a-person.ps1 -Programs <directory of the two>
 #
@@ -14,12 +14,14 @@ $ErrorActionPreference = "Stop"
 
 $stand = Join-Path $env:SystemDrive "nitid-person"
 $repository = Join-Path $PSScriptRoot "..\.."
-New-Item -ItemType Directory -Force "$stand\programs", "$stand\tools", "$stand\src\thumbs" | Out-Null
+New-Item -ItemType Directory -Force "$stand\programs", "$stand\tools", "$stand\src\thumbs", "$stand\src\install", "$stand\assets" | Out-Null
 foreach ($program in "nitid.exe", "nitidw.exe") {
     Copy-Item (Join-Path $Programs $program) "$stand\programs"
 }
-Copy-Item (Join-Path $repository "tools\check-thumbnails.ps1") "$stand\tools"
+Copy-Item (Join-Path $repository "tools\check-thumbnails.ps1"), (Join-Path $repository "tools\check-file-icons.ps1") "$stand\tools"
 Copy-Item (Join-Path $repository "src\thumbs\samples.rs") "$stand\src\thumbs"
+Copy-Item (Join-Path $repository "src\install\file_icons.rs") "$stand\src\install"
+Copy-Item -Recurse (Join-Path $repository "assets\file-icons") "$stand\assets"
 
 # What the person does. Whatever it says goes to a file, and then how it ended:
 # the output of a process somebody else started does not reach this one.
@@ -38,12 +40,23 @@ try {
         if (-not (Test-Path $dll)) { throw "the install wrote no $dll" }
 
         & "$stand\tools\check-thumbnails.ps1"
+        & "$stand\tools\check-file-icons.ps1"
+
+        # And over the one type every format went by up to v0.51, which an
+        # install keeps where it finds it.
+        $before = "HKCU:\Software\Classes\lacodda.nitid.image"
+        New-Item -Force "$before\shell\open\command" | Out-Null
+        Set-ItemProperty -LiteralPath "$before\shell\open\command" -Name "(default)" -Value "`"$(Split-Path $dll)\nitidw.exe`" `"%1`""
+        & "$stand\programs\nitid.exe" install
+        if ($LASTEXITCODE -ne 0) { throw "a second nitid install stopped with code $LASTEXITCODE" }
+        & "$stand\tools\check-file-icons.ps1"
 
         # With the DLL in use: the host that drew those still has it.
         & "$stand\programs\nitid.exe" uninstall
         if ($LASTEXITCODE -ne 0) { throw "nitid uninstall stopped with code $LASTEXITCODE" }
         if (Test-Path $dll) { throw "uninstalling left $dll" }
         if (Test-Path "HKCU:\Software\Classes\.jxl\ShellEx") { throw "uninstalling left the thumbnails registered" }
+        if (Test-Path "HKCU:\Software\Classes\lacodda.nitid.*") { throw "uninstalling left the file types registered" }
     } *>&1 | Out-File "$stand\said.txt" -Encoding utf8
     $ended = "well"
 } catch {

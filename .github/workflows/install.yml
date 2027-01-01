@@ -52,7 +52,7 @@ jobs:
         run: |
           $exe = Join-Path $env:LOCALAPPDATA "Programs\nitid\nitid.exe"
           & $exe --version
-          if (-not (Test-Path "HKCU:\Software\Classes\lacodda.nitid.image")) { throw "nitid is not registered for pictures" }
+          if (-not ((Get-Item "HKCU:\Software\Classes\.jpg\OpenWithProgids").Property -like "lacodda.nitid.*")) { throw "nitid is not registered for pictures" }
           if (-not (Test-Path "HKCU:\Software\Classes\Directory\shell\nitid\command")) { throw "folders have no 'Open with nitid'" }
           $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").nitid
           if ($run -notlike "*nitidw.exe*--resident") { throw "the sign-in entry is '$run'" }
@@ -81,7 +81,7 @@ jobs:
             if (-not (Test-Path (Join-Path $env:NITID_INSTALL_DIR $program))) { throw "the copy has no $program" }
           }
           & (Join-Path $env:NITID_INSTALL_DIR "nitid.exe") --version
-          if (Test-Path "HKCU:\Software\Classes\lacodda.nitid.image") { throw "a copy registered itself for pictures" }
+          if (Test-Path "HKCU:\Software\Classes\lacodda.nitid.*") { throw "a copy registered itself for pictures" }
           if (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\nitid")) { throw "a copy installed itself as well" }
           $path = [string](Get-Item "HKCU:\Environment").GetValue("Path", "", "DoNotExpandEnvironmentNames")
           if ($path -like "*nitid*") { throw "a copy reached the PATH: $path" }
@@ -106,7 +106,7 @@ jobs:
           $env:NITID_VERSION = $env:TAG
           $env:NITID_NO_PATH = "1"
           Get-Content -Raw tools/install.ps1 | Invoke-Expression
-          if (-not (Test-Path "HKCU:\Software\Classes\lacodda.nitid.image")) { throw "nitid is not registered for pictures" }
+          if (-not ((Get-Item "HKCU:\Software\Classes\.jpg\OpenWithProgids").Property -like "lacodda.nitid.*")) { throw "nitid is not registered for pictures" }
           $path = [string](Get-Item "HKCU:\Environment").GetValue("Path", "", "DoNotExpandEnvironmentNames")
           if ($path -like "*Programs\nitid*") { throw "NITID_NO_PATH was set and the PATH has nitid on it: $path" }
 
@@ -139,4 +139,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "$previous could not update itself" }
           $said = & $exe --version
           if ($said -ne "nitid $($env:TAG.TrimStart('v'))") { throw "after updating from $previous it says '$said'" }
-          if (-not (Test-Path "HKCU:\Software\Classes\lacodda.nitid.image")) { throw "the update lost the registration" }
+          if (-not ((Get-Item "HKCU:\Software\Classes\.jpg\OpenWithProgids").Property -like "lacodda.nitid.*")) { throw "the update lost the registration" }
