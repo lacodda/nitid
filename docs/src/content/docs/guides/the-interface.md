@@ -37,6 +37,12 @@ into it: they are where you look when a button is not where you expected.
 While the menu is open the toolbar stays down, wherever the pointer goes; a
 click or `Esc` puts it away, and `Esc` then does nothing else.
 
+**Set to stay, it has room of its own.** With the toolbar on *always* in the
+settings the picture is fitted below it, and nothing of the photograph is
+hidden; the status line on *always* gets its room at the bottom the same way. A
+toolbar that comes and goes is drawn over the picture instead, so that the
+picture does not move each time you reach for it.
+
 **The status line gives way too.** In a narrow window the facts leave from its
 end, whole, and then the name gives up its beginning. Nothing is drawn over
 anything else.

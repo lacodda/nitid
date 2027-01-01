@@ -14,12 +14,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::SystemServices::MK_LBUTTON;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_NamePropertyId};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetKeyboardState, VK_CONTROL, VK_LCONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsWindowVisible, PostMessageW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WHEEL_DELTA, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    EnumWindows, GetClientRect, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WHEEL_DELTA, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 use windows::core::{BOOL, BSTR};
 
@@ -49,8 +52,13 @@ impl Viewer {
         Self::start(picture, "", true)
     }
 
-    /// The same, with these lines in its settings and no record of its frames:
-    /// one takes a debug build the better part of a second.
+    /// The same, with these lines in its settings.
+    pub fn open_with(picture: &Path, settings: &str) -> Self {
+        Self::start(picture, settings, true)
+    }
+
+    /// And with no record of its frames: one takes a debug build the better
+    /// part of a second.
     pub fn open_unrecorded(picture: &Path, settings: &str) -> Self {
         Self::start(picture, settings, false)
     }
@@ -83,6 +91,29 @@ impl Viewer {
 
     pub fn press(&self, key: Key) {
         press(self.window, key);
+    }
+
+    /// Press a key with Ctrl held down, which stays so until `seen` returns.
+    ///
+    /// A message does not say what else is held: the window asks its own
+    /// thread's keyboard, and that is what is told here. The keyboard of
+    /// whoever is at the machine is another one.
+    pub fn press_with_ctrl(&self, key: Key, seen: impl FnOnce()) {
+        let mut keys = [0u8; 256];
+        // SAFETY: this thread is given a queue by looking into it, joined to
+        // the window's for as long as the key is held, and parted from it.
+        unsafe {
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+            let (here, there) = (GetCurrentThreadId(), GetWindowThreadProcessId(self.window, None));
+            AttachThreadInput(here, there, true).ok().expect("joining the window's keyboard");
+            keys[usize::from(VK_CONTROL.0)] = 0x80;
+            keys[usize::from(VK_LCONTROL.0)] = 0x80;
+            SetKeyboardState(&keys).expect("holding Ctrl");
+            self.press(key);
+            seen();
+            SetKeyboardState(&[0; 256]).expect("letting Ctrl go");
+            let _ = AttachThreadInput(here, there, false);
+        }
     }
 
     /// Turn the wheel over the middle of the window, away from oneself.
@@ -123,6 +154,22 @@ impl Viewer {
         }
     }
 
+    /// Take hold of one point of the window with the left button and let go of
+    /// it at another: all at once, for the reason a click is.
+    pub fn drag(&self, from: POINT, to: POINT) {
+        let packed = |at: POINT| LPARAM(((at.y as u16 as isize) << 16) | at.x as u16 as isize);
+        let held = WPARAM(MK_LBUTTON.0 as usize);
+        for (message, with, at) in [
+            (WM_MOUSEMOVE, WPARAM(0), from),
+            (WM_LBUTTONDOWN, held, from),
+            (WM_MOUSEMOVE, held, to),
+            (WM_LBUTTONUP, WPARAM(0), to),
+        ] {
+            // SAFETY: posting to a window of a process this test started.
+            unsafe { PostMessageW(Some(self.window), message, with, packed(at)) }.expect("dragging with the button");
+        }
+    }
+
     /// Make what is inside the window's frame this many logical pixels.
     pub fn resize(&self, (width, height): (u32, u32)) {
         let physical = |points: u32| (points as f32 * self.scale_factor()).round() as i32;
@@ -147,6 +194,17 @@ impl Viewer {
     /// The middle of the control called `name`, in the window's own physical
     /// pixels, if there is one now: found as a screen reader finds it.
     pub fn control(&self, name: &str) -> Option<POINT> {
+        self.controls(name).into_iter().next()
+    }
+
+    /// All the controls called `name`, the highest in the window first.
+    pub fn controls(&self, name: &str) -> Vec<POINT> {
+        let mut found = self.find(name).unwrap_or_default();
+        found.sort_by_key(|at| at.y);
+        found
+    }
+
+    fn find(&self, name: &str) -> Option<Vec<POINT>> {
         // SAFETY: asking for what COM needs once a thread; asked again, it
         // says so and does nothing.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -157,19 +215,17 @@ impl Viewer {
             let called = automation
                 .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(BSTR::from(name)))
                 .expect("a condition on a name");
-            let there = automation
-                .ElementFromHandle(self.window)
-                .ok()?
-                .FindFirst(TreeScope_Descendants, &called)
-                .ok()?
-                .CurrentBoundingRectangle()
-                .ok()?;
+            let found = automation.ElementFromHandle(self.window).ok()?.FindAll(TreeScope_Descendants, &called).ok()?;
             let mut origin = POINT::default();
             let _ = ClientToScreen(self.window, &mut origin);
-            Some(POINT {
-                x: (there.left + there.right) / 2 - origin.x,
-                y: (there.top + there.bottom) / 2 - origin.y,
-            })
+            let middle = |index| {
+                let there = found.GetElement(index).ok()?.CurrentBoundingRectangle().ok()?;
+                Some(POINT {
+                    x: (there.left + there.right) / 2 - origin.x,
+                    y: (there.top + there.bottom) / 2 - origin.y,
+                })
+            };
+            Some((0..found.Length().ok()?).filter_map(middle).collect())
         }
     }
 

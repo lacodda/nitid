@@ -1448,26 +1448,36 @@ impl App {
 
     /// The part of the window two compared pictures have: what the bars that
     /// stay up beside them leave. Side by side that is the toolbar too, which
-    /// holds the choice of split; a blink has only the lines at the bottom.
+    /// holds the choice of split; a blink has it only when it is pinned open.
     fn compared_area(&self, window: (u32, u32), layout: Layout) -> compare::Rect {
-        let scale = self.scale_factor();
         let (top, bottom) = self.interface.taken_by_comparison();
-        let pixels = |points: f32| (points * scale).round() as u32;
-        let top = if layout == Layout::Side { pixels(top).min(window.1) } else { 0 };
-        (0, top, window.0, window.1.saturating_sub(top + pixels(bottom)))
+        let top = match layout {
+            Layout::Side => top,
+            Layout::Blink => self.interface.taken_by_pinned().0,
+        };
+        compare::between(window, (top, bottom), self.scale_factor())
     }
 
-    /// The size the picture on screen is framed against: its pane while two
-    /// are side by side, the whole window otherwise.
-    fn picture_area(&self) -> (u32, u32) {
+    /// The part of the window a picture on its own has: all of it but for the
+    /// bars that are pinned open.
+    fn single_area(&self, window: (u32, u32)) -> compare::Rect {
+        compare::between(window, self.interface.taken_by_pinned(), self.scale_factor())
+    }
+
+    /// Where in the window the picture on screen is framed: its pane while two
+    /// are side by side, what the bars leave otherwise.
+    fn picture_rect(&self) -> compare::Rect {
         match (self.pane_rects(), self.comparing.as_ref()) {
-            (Some((_, [_, current])), _) => (current.2, current.3),
-            (None, Some(comparison)) => {
-                let area = self.compared_area(self.window_size(), comparison.layout);
-                (area.2, area.3)
-            }
-            (None, None) => self.window_size(),
+            (Some((_, [_, current])), _) => current,
+            (None, Some(comparison)) => self.compared_area(self.window_size(), comparison.layout),
+            (None, None) => self.single_area(self.window_size()),
         }
+    }
+
+    /// The size the picture on screen is framed against.
+    fn picture_area(&self) -> (u32, u32) {
+        let (_, _, width, height) = self.picture_rect();
+        (width, height)
     }
 
     /// Frame the picture on screen for the area it has now — after a
@@ -1486,11 +1496,14 @@ impl App {
     fn which_at(&self, position: (f32, f32)) -> (Which, (f32, f32)) {
         match (self.comparing.as_ref(), self.pane_rects()) {
             (_, Some((split, rects))) => compare::pane_at(&rects, split, position),
-            (Some(comparison), None) => (comparison.showing(Instant::now()), position),
-            (None, None) => (Which::Current, position),
+            (comparing, None) => (
+                comparing.map_or(Which::Current, |comparison| comparison.showing(Instant::now())),
+                compare::within(self.picture_rect(), position),
+            ),
         }
     }
 
+    /// Which picture the pointer is over, and where in the room it has.
     fn under_pointer(&self) -> (Which, (f32, f32)) {
         self.which_at(self.cursor_position())
     }
@@ -1679,9 +1692,8 @@ impl App {
         // pointer has to be told: the toolbar's own rule only answers to
         // where the pointer is.
         self.interface.set_chrome(self.config.appearance);
-        if self.comparing.is_some() {
-            self.fit_to_area();
-        }
+        // And the picture takes the room that leaves it.
+        self.fit_to_area();
         // The folder that is open takes the new order too. A selection keeps
         // its own until it is asked for one.
         let order = self.config.behaviour.order;
@@ -2016,8 +2028,9 @@ impl App {
             view: framed(&shown.view, rect),
             orientation: shown.orientation.then(shown.turn),
         };
+        // The other display has no bars on it.
         let Some(comparison) = self.comparing.as_ref() else {
-            return vec![current(whole)];
+            return vec![current(if mirrored { whole } else { self.single_area(window) })];
         };
 
         // The pinned picture is framed from the one being steered, every
@@ -2030,7 +2043,6 @@ impl App {
             view: framed(&pinned_view, rect),
             orientation: comparison.pinned.orientation(),
         };
-        // The other display has no bars on it.
         let area = if mirrored { whole } else { self.compared_area(window, comparison.layout) };
         match comparison.layout {
             Layout::Side => {
@@ -2978,7 +2990,7 @@ impl App {
     /// the pan and the drag-out alone rather than asking again about state it
     /// does not own.
     fn begin_crop_drag(&mut self) -> bool {
-        let cursor = (self.cursor.x as f32, self.cursor.y as f32);
+        let (_, cursor) = self.under_pointer();
         let Some(shown) = self.shown.as_ref() else {
             return false;
         };
@@ -3005,7 +3017,7 @@ impl App {
     /// Answers whether anything moved, so the caller asks for a frame only
     /// when there is a new one to draw.
     fn carry_crop_drag(&mut self) -> bool {
-        let cursor = (self.cursor.x as f32, self.cursor.y as f32);
+        let (_, cursor) = self.under_pointer();
         let Some(shown) = self.shown.as_ref() else {
             return false;
         };
@@ -3059,13 +3071,13 @@ impl App {
         let area = crop.area();
         let top_left = shown.view.point_on_screen((area.left, area.top));
         let bottom_right = shown.view.point_on_screen((area.right, area.bottom));
-        // The view answers in physical pixels; egui lays out in logical
-        // points. A window on a 200% display would otherwise draw the box at
-        // twice the size of the picture it sits over.
-        let rect = egui::Rect::from_min_max(
-            egui::pos2(top_left.0 / scale, top_left.1 / scale),
-            egui::pos2(bottom_right.0 / scale, bottom_right.1 / scale),
-        );
+        // The view answers in physical pixels of the room the picture has;
+        // egui lays out in logical points of the window. A window on a 200%
+        // display would otherwise draw the box at twice the size of the
+        // picture it sits over, and one with a bar pinned open, above it.
+        let (left, top, _, _) = self.picture_rect();
+        let in_points = |(x, y): (f32, f32)| egui::pos2((x + left as f32) / scale, (y + top as f32) / scale);
+        let rect = egui::Rect::from_min_max(in_points(top_left), in_points(bottom_right));
 
         let (_, _, width, height) = area.to_pixels(crop.image());
         Some(crate::interface::CropView {

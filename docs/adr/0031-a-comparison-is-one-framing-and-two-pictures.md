@@ -33,7 +33,8 @@ again, so pinning a large file costs nothing.
 rectangle and the picture drawn in it. `draw_pane` sets the viewport to the
 pane, so a placement worked out against the pane's size lands inside it, and
 the scissor to the same rectangle as a guarantee. A single picture is one pane
-covering the window, which is the path every frame took before.
+covering the window, which is the path every frame took before. (Since v0.52.1
+it covers what the bars that are set to stay leave of the window.)
 
 **One framing; the other is derived.** The view of the picture being steered
 is the only framing there is. The pinned picture's is worked out from it on

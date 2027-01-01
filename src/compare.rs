@@ -101,6 +101,19 @@ pub fn panes(area: Rect, split: Split, gutter: u32, ratio: f32) -> [Rect; 2] {
     }
 }
 
+/// What the bars along the top and the bottom of a window leave between them,
+/// in physical pixels. The bars are given in logical points.
+pub fn between(window: (u32, u32), (top, bottom): (f32, f32), scale_factor: f32) -> Rect {
+    let pixels = |points: f32| (points * scale_factor).round() as u32;
+    let top = pixels(top).min(window.1);
+    (0, top, window.0, window.1.saturating_sub(top + pixels(bottom)))
+}
+
+/// Where in a rectangle a window position is.
+pub fn within(rect: Rect, position: (f32, f32)) -> (f32, f32) {
+    (position.0 - rect.0 as f32, position.1 - rect.1 as f32)
+}
+
 /// Which pane a window position is in, and where in it.
 ///
 /// A position in the gutter belongs to the nearer pane: a wheel notch or a
@@ -114,7 +127,7 @@ pub fn pane_at(panes: &[Rect; 2], split: Split, position: (f32, f32)) -> (Which,
         Split::Down => position.1 >= ((first.1 + first.3) as f32 + second.1 as f32) / 2.0,
     };
     let (which, rect) = if in_second { (Which::Current, second) } else { (Which::Pinned, first) };
-    (which, (position.0 - rect.0 as f32, position.1 - rect.1 as f32))
+    (which, within(*rect, position))
 }
 
 /// The clock of a blink.
@@ -380,6 +393,15 @@ pub fn gap_text(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bars are given in points and the room in pixels, and a window too
+    /// small for its bars leaves none rather than wrapping round.
+    #[test]
+    fn the_bars_leave_what_is_between_them() {
+        assert_eq!(between((1000, 800), (0.0, 0.0), 1.5), (0, 0, 1000, 800));
+        assert_eq!(between((1000, 800), (40.0, 32.0), 1.5), (0, 60, 1000, 692));
+        assert_eq!(between((1000, 50), (40.0, 32.0), 1.5), (0, 50, 1000, 0));
+    }
 
     fn shot() -> Shot {
         Shot {

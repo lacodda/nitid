@@ -1040,6 +1040,17 @@ impl Interface {
         (top, STRIP_HEIGHT + status)
     }
 
+    /// What the bars that stay up whatever the pointer does take of the window
+    /// from the top and from the bottom, in logical points.
+    ///
+    /// A bar pinned open has room of its own: laid over the picture it would
+    /// hide the same strip of every one. A bar that comes and goes is drawn
+    /// over the picture instead, which would otherwise move each time.
+    pub fn taken_by_pinned(&self) -> (f32, f32) {
+        let room = |bar: Chrome, height: f32| if bar == Chrome::Always { height } else { 0.0 };
+        (room(self.chrome.toolbar, TOOLBAR_HEIGHT), room(self.chrome.status_line, STATUS_HEIGHT))
+    }
+
     /// What the start screen asked for, if it asked this frame.
     pub fn take_recent(&mut self) -> Option<RecentAction> {
         self.recent_action.take()
@@ -5670,6 +5681,24 @@ pub(crate) mod tests {
         assert!(interface.toolbar_shown, "a pointer far from the top took the pinned toolbar away");
         interface.follow_pointer(None);
         assert!(interface.toolbar_shown, "the pointer leaving took the pinned toolbar away");
+    }
+
+    /// A bar that stays has room of its own, and one that comes and goes or is
+    /// off takes none: the picture does not move when it appears.
+    #[test]
+    fn only_a_pinned_bar_takes_room_from_the_picture() {
+        let taken = |toolbar, status_line| {
+            Interface::new(Appearance {
+                toolbar,
+                status_line,
+                ..Appearance::default()
+            })
+            .taken_by_pinned()
+        };
+        assert_eq!(taken(Chrome::Hover, Chrome::Hover), (0.0, 0.0));
+        assert_eq!(taken(Chrome::Never, Chrome::Never), (0.0, 0.0));
+        assert_eq!(taken(Chrome::Always, Chrome::Hover), (TOOLBAR_HEIGHT, 0.0));
+        assert_eq!(taken(Chrome::Hover, Chrome::Always), (0.0, STATUS_HEIGHT));
     }
 
     /// The rules a person chose are the ones the first frame is drawn by, not
