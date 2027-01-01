@@ -17,6 +17,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
+use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+use windows::core::HSTRING;
 use windows_registry::CURRENT_USER;
 
 /// A machine of the test's own, as far as installing is concerned.
@@ -43,7 +45,18 @@ impl Machine {
     fn install(&self) -> String {
         let said = self.run(Path::new(env!("CARGO_BIN_EXE_nitid")), "install");
         assert!(said.status.success(), "{}", text(&said));
+        // It starts the resident and does not wait for it, and one that is not
+        // up yet does not hear the uninstall.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.resident_running() {
+            assert!(Instant::now() < deadline, "install did not start the resident");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         text(&said)
+    }
+
+    fn resident_running(&self) -> bool {
+        unsafe { FindWindowW(&HSTRING::from(format!("lacodda.nitid.resident{}", self.tag)), None) }.is_ok()
     }
 
     /// This machine's corner of the registry.
